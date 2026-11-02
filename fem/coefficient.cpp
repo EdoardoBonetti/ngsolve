@@ -6342,6 +6342,7 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
     
   public:
     CompiledCoefficientFunction() = default;
+    bool RealCompiled() const { return _real_compile; }
     CompiledCoefficientFunction (shared_ptr<CoefficientFunction> acf)
       : CompiledCoefficientFunctionInterface(acf->Dimension(), acf->IsComplex()), cf(acf) // , compiled_function(nullptr), compiled_function_simd(nullptr)
     {
@@ -7177,6 +7178,13 @@ class RealImagCF : public T_CoefficientFunction<RealImagCF>
   shared_ptr<CoefficientFunction> RealImag(shared_ptr<CoefficientFunction> cf)
   {
     return make_shared<RealImagCF>(cf);
+  }
+
+  // true if cf is a CompiledCoefficientFunction compiled to C++ (realcompile=True); used by the symbolic integrators
+  bool IsRealCompiledCF (const CoefficientFunction & cf)
+  {
+    auto ccf = dynamic_cast<const CompiledCoefficientFunction*> (&cf);
+    return ccf && ccf->RealCompiled();
   }
 
   shared_ptr<CompiledCoefficientFunctionInterface> Compile (shared_ptr<CoefficientFunction> c, bool realcompile, int maxderiv, bool wait, bool keep_files)
