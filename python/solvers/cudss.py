@@ -10,18 +10,26 @@ def _stream_package(solver):
     return pkg if pkg in package_wrapper.PACKAGE else "cuda"
 
 
-def _hybrid_execution(limit=None):
+def _free_device_memory():
+    from cuda.bindings import runtime
+    err, free, total = runtime.cudaMemGetInfo()
+    return free
+
+
+def _set_hybrid_limit(solver, limit=None):
     # keep the factors in host memory, limit is the device memory used as working space
-    # (bytes, "6GiB", "80%"), default 90% of the free device memory
-    import nvmath.sparse.advanced as nvs
+    # (bytes, "6GiB", "80%"), default 90% of the device memory left after the analysis
+    from nvmath.internal import utils
+    free = _free_device_memory()
+    need = int(solver.plan_info.memory_estimates.hybrid_min_device_memory)
     if limit is None:
-        from cuda.bindings import runtime
-        err, free, total = runtime.cudaMemGetInfo()
-        limit = int(0.9 * free)
-    elif isinstance(limit, float):
-        limit = int(limit)
-    return nvs.ExecutionCUDA(hybrid_memory_mode_options=nvs.HybridMemoryModeOptions(
-        hybrid_memory_mode=True, hybrid_device_memory_limit=limit))
+        limit = max(int(0.9 * free), min(need, free))
+    else:
+        limit = utils.get_memory_limit_from_device_id(int(limit) if isinstance(limit, float) else limit, solver.device_id)
+    if limit < need:
+        raise MemoryError(f"cuDSS hybrid memory mode needs {need / 2**30:.2f} GiB device memory, "
+                          f"the limit is {limit / 2**30:.2f} GiB ({free / 2**30:.2f} GiB free)")
+    solver._internal_config.hybrid_device_memory_limit = limit
 
 
 class CudssSolver(ngla.SparseFactorizationInterface):
@@ -30,13 +38,26 @@ class CudssSolver(ngla.SparseFactorizationInterface):
     spd = False
 
     def __init__(self, *args, **kwargs):
-        """inverse flag hybrid: True or device memory limit (bytes, "6GiB", "80%") to keep
-        the factors in host memory, False to never do so. Default: switch to hybrid
-        memory mode if the factors do not fit into device memory."""
+        """inverse flags:
+        hybrid: True or device memory limit (bytes, "6GiB", "80%") to keep the factors
+          in host memory, False to never do so. Default: switch to hybrid memory mode
+          if the factors do not fit into device memory.
+        reordering: default|nested_dissection|amd|colamd|btf_colamd. colamd enables
+          global partial pivoting (more fill, no hybrid memory mode).
+        pivot_zero_diagonal: cuDSS pivots only locally by default and fails on zero
+          diagonal entries (saddle point systems). They are perturbed by this factor
+          times the row maximum and the solution is corrected by iterative refinement
+          with the original matrix. Default 1e-8, False to disable.
+        refinement: maximal iterative refinement steps, default 3 if a diagonal is
+          perturbed, else 0."""
         super().__init__(*args, **kwargs)
-        self.hybrid = None
+        flags = {}
         if args and hasattr(args[0], "inverse_flags"):
-            self.hybrid = args[0].inverse_flags.ToDict().get("hybrid")
+            flags = args[0].inverse_flags.ToDict()
+        self.hybrid = flags.get("hybrid")
+        self.reordering = flags.get("reordering")
+        self.pivot_zero_diagonal = flags.get("pivot_zero_diagonal", 1e-8)
+        self.refinement = flags.get("refinement")
         self._hybrid_active = self.hybrid not in (None, False)
 
     @TimeFunction
@@ -58,6 +79,7 @@ class CudssSolver(ngla.SparseFactorizationInterface):
         if np.iscomplexobj(csr.data):
             self.dtype = np.complex64 if self.dtype == np.float32 else np.complex128
         csr = csr.astype(self.dtype, copy=False)
+        self._full = csr
 
         options = make_directsolver_options()
         use_spd = self.spd or getattr(self, "is_spd", False)
@@ -76,16 +98,52 @@ class CudssSolver(ngla.SparseFactorizationInterface):
                 options.sparse_system_type = nvs.DirectSolverMatrixType.SYMMETRIC
             options.sparse_system_view = nvs.DirectSolverMatrixViewType.LOWER
 
-        tmp = np.empty(csr.shape[1], dtype=csr.dtype)
-        self.solver = nvs.DirectSolver(csr, tmp, options=options,
-                                       execution=self._execution())
-        self.solver.plan()
-        self._is_first_factor_call = True
+        self._diag_pos, self._diag_pert = None, None
+        if self.pivot_zero_diagonal and not use_spd:
+            zero = abs(self._full.diagonal()) <= 1e-14 * abs(self._full.data).max()
+            if zero.any():
+                rows = np.repeat(np.arange(csr.shape[0]), np.diff(csr.indptr))
+                self._diag_pos = np.where((rows == csr.indices) & zero[rows])[0]
+                rowmax = abs(self._full).max(axis=1).toarray().ravel()
+                self._diag_pert = self.pivot_zero_diagonal * rowmax[rows[self._diag_pos]]
+                csr = csr.copy()
+                csr.data[self._diag_pos] += self._diag_pert
+        self._nrefine = (self.refinement if self.refinement is not None
+                         else 3 if self._diag_pos is not None else 0)
 
-    def _execution(self):
-        if not self._hybrid_active:
-            return None
-        return _hybrid_execution(None if self.hybrid in (None, True) else self.hybrid)
+        reordering = self.reordering
+        tmp = np.empty(csr.shape[1], dtype=csr.dtype)
+        execution = None
+        if self._hybrid_active:
+            execution = nvs.ExecutionCUDA(hybrid_memory_mode_options=nvs.HybridMemoryModeOptions(hybrid_memory_mode=True))
+        self.solver = nvs.DirectSolver(csr, tmp, options=options, execution=execution)
+        self._global_pivoting = reordering in ("colamd", "btf_colamd")
+        if reordering not in (None, "default"):
+            from nvmath.bindings import cudss
+            self.solver.plan_config.reordering_algorithm = cudss.ReorderingAlg[reordering.upper()]
+        try:
+            self.solver.plan()
+        except Exception as e:
+            from nvmath.bindings.cudss import cuDSSError, Status
+            if not (isinstance(e, cuDSSError) and e.status == Status.ALLOC_FAILED):
+                raise
+            raise MemoryError(f"cuDSS analysis does not fit into device memory ({_free_device_memory() / 2**30:.2f} GiB free)") from e
+        self._is_first_factor_call = True
+        if self._hybrid_active:
+            # the minimal device memory is known after the analysis
+            _set_hybrid_limit(self.solver, None if self.hybrid in (None, True) else self.hybrid)
+        elif self.hybrid is None and self.solver.plan_info.memory_estimates.peak_device_memory > _free_device_memory():
+            self._switch_to_hybrid()
+
+    def _switch_to_hybrid(self):
+        if self._global_pivoting:
+            raise MemoryError("cuDSS: factors with global pivoting (colamd) do not fit into "
+                              "device memory, and hybrid memory mode does not support it")
+        print("cuDSS: factors do not fit into device memory, switching to hybrid memory mode")
+        self._hybrid_active = True
+        self.solver.free()
+        self.solver = None
+        self.Analyze()
 
     @TimeFunction
     def Factor(self):
@@ -99,6 +157,9 @@ class CudssSolver(ngla.SparseFactorizationInterface):
             else:
                 values = mat.AsVector().FV().NumPy()
             values = values.astype(self.dtype, copy=False)
+            if self._diag_pos is not None:
+                values = values.copy()
+                values[self._diag_pos] += self._diag_pert
             stream_holder = utils.get_or_create_stream(self.solver.device_id, None, _stream_package(self.solver))
             values_tensor = NumpyTensor(values)
             self.solver.a.values.copy_(values_tensor, stream_holder)
@@ -106,13 +167,9 @@ class CudssSolver(ngla.SparseFactorizationInterface):
             self.solver.factorize()
         except Exception as e:
             from nvmath.bindings.cudss import cuDSSError, Status
-            if self.hybrid is not None or not (isinstance(e, cuDSSError) and e.status == Status.ALLOC_FAILED):
+            if self._hybrid_active or self.hybrid is not None or not (isinstance(e, cuDSSError) and e.status == Status.ALLOC_FAILED):
                 raise
-            print("cuDSS: factors do not fit into device memory, switching to hybrid memory mode")
-            self._hybrid_active = True
-            self.solver.free()
-            self.solver = None
-            self.Analyze()
+            self._switch_to_hybrid()
             self.solver.factorize()
         self._is_first_factor_call = False
 
@@ -121,9 +178,23 @@ class CudssSolver(ngla.SparseFactorizationInterface):
         from nvmath.internal import utils
         from nvmath.internal.tensor_ifc_numpy import NumpyTensor
         stream_holder = utils.get_or_create_stream(self.solver.device_id, None, _stream_package(self.solver))
-        self.solver.b.copy_(NumpyTensor(b.FV().NumPy().astype(self.dtype, copy=False)), stream_holder)
-        result = self.solver.solve()
-        sol.FV().NumPy()[:] = result
+        rhs = b.FV().NumPy().astype(self.dtype, copy=False)
+        self.solver.b.copy_(NumpyTensor(rhs), stream_holder)
+        x = self.solver.solve().copy()
+        if self._nrefine:
+            # refinement with the original matrix, the factors may be perturbed
+            A = self._full
+            bnorm = np.linalg.norm(rhs)
+            rnorm_old = np.inf
+            for _ in range(self._nrefine):
+                r = rhs - A @ x
+                rnorm = np.linalg.norm(r)
+                if rnorm <= 1e-15 * bnorm or rnorm > 0.5 * rnorm_old:
+                    break
+                rnorm_old = rnorm
+                self.solver.b.copy_(NumpyTensor(r), stream_holder)
+                x += self.solver.solve()
+        sol.FV().NumPy()[:] = x
 
     def __del__(self):
         if self.solver is not None:

@@ -321,6 +321,20 @@ namespace ngcomp
       static_cast<const HCurlDivFiniteElement<D>&> (bfel).CalcMappedDivShape (mir, mat);      
     }
     
+    using DiffOp<DiffOpDivHCurlDiv<D>>::ApplySIMDIR;
+    static void ApplySIMDIR (const FiniteElement & fel, const SIMD_BaseMappedIntegrationRule & mir,
+                             BareSliceVector<double> x, BareSliceMatrix<SIMD<double>> y)
+    {
+      static_cast<const HCurlDivFiniteElement<D>&>(fel).EvaluateDiv (mir, x, y);
+    }
+
+    using DiffOp<DiffOpDivHCurlDiv<D>>::AddTransSIMDIR;
+    static void AddTransSIMDIR (const FiniteElement & fel, const SIMD_BaseMappedIntegrationRule & mir,
+                                BareSliceMatrix<SIMD<double>> y, BareSliceVector<double> x)
+    {
+      static_cast<const HCurlDivFiniteElement<D>&>(fel).AddDivTrans (mir, y, x);
+    }
+
     /*
     
     template <typename FEL, typename SIP, typename MAT>
@@ -456,14 +470,6 @@ namespace ngcomp
 
   
 
-  template <int D>
-  class NGS_DLL_HEADER HCurlDivMassIntegrator 
-    : public T_BDBIntegrator<DiffOpIdHCurlDiv<D>, DiagDMat<D*D> >
-  {
-  public:
-    using T_BDBIntegrator<DiffOpIdHCurlDiv<D>, DiagDMat<D*D>>::T_BDBIntegrator;
-  };
-  
   
   HCurlDivFESpace :: HCurlDivFESpace (shared_ptr<MeshAccess> ama,const Flags & flags,bool checkflags)
     : FESpace(ama,flags)
@@ -483,13 +489,11 @@ namespace ngcomp
     uniform_order_inner = int(flags.GetNumFlag("orderinner",order));
     uniform_order_trace = int(flags.GetNumFlag("ordertrace",-1));     
 
-    auto one = make_shared<ConstantCoefficientFunction>(1);
     if(ma->GetDimension() == 2)
     {
       evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundaryHCurlDiv<1>>>();
       evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHCurlDiv<2>>>();
       // evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHCurlDiv_old<2>>>();
-      // integrator[VOL] = make_shared<HCurlDivMassIntegrator<2>> (one);
       flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpDivHCurlDiv<2>>>();
     }
     else
@@ -498,7 +502,6 @@ namespace ngcomp
       // evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHCurlDiv_old<3>>>();
       // additional_evaluators.Set("oldid",  make_shared<T_DifferentialOperator<DiffOpIdHCurlDiv_old<3>>>());
       evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHCurlDiv<3>>>();
-      // integrator[VOL] = make_shared<HCurlDivMassIntegrator<3>> (one);
       flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpDivHCurlDiv<3>>>();
     }
 
@@ -658,6 +661,18 @@ namespace ngcomp
                     ndof += first_facet_dof[f+1] - first_facet_dof[f];            
                 }
           break;
+      case ET_PRISM:
+          ndof += HCurlDivFE<ET_PRISM>::GetNInnerDofs(oi);
+
+          if (ot > -1)
+            ndof += HCurlDivFE<ET_PRISM>::GetNTraceDofs(ot);
+
+          if(discontinuous)
+                {
+                  for (auto f : ma->GetElFacets(ei))
+                    ndof += first_facet_dof[f+1] - first_facet_dof[f];
+                }
+          break;
       case ET_HEX:	
           ndof += 2 * (oi+1) * (oi+1) * (oi+1); // + 6 * (oi+1) * (oi+1) * (oi-1);
 
@@ -809,6 +824,11 @@ namespace ngcomp
         
           break;*/
 
+      case ET_PRISM:
+        for (auto dof : innerdofs)
+          ctofdof[dof] = LOCAL_DOF;
+        break;
+
       case ET_HEX:
         diag_offset = 2 * (oi+1)*(oi+1)*(oi+1);
         //dev-diagonal dofs
@@ -896,6 +916,11 @@ namespace ngcomp
     {
       if(!discontinuous)
       {
+        int facet_nr = ei.Nr();
+        if (ma->GetDimension() == 3)
+          facet_nr = ma->GetSElFace(ei.Nr());
+        int surface_order = order_facet[facet_nr];
+
         auto feseg = new (alloc) HCurlDivSurfaceFE<ET_SEGM> (order);
         auto fetr = new (alloc) HCurlDivSurfaceFE<ET_TRIG> (order);
         auto fequ = new (alloc) HCurlDivSurfaceFE<ET_QUAD> (order);
@@ -904,17 +929,17 @@ namespace ngcomp
         {
           case ET_SEGM:  
             feseg->SetVertexNumbers (ngel.Vertices());
-            feseg->SetOrderInner(order_facet[ei.Nr()]);
+            feseg->SetOrderInner(surface_order);
             feseg->ComputeNDof();
             return *feseg;
           case ET_TRIG:          
             fetr->SetVertexNumbers (ngel.Vertices());
-            fetr->SetOrderInner(order_facet[ei.Nr()]);
+            fetr->SetOrderInner(surface_order);
             fetr->ComputeNDof();
             return *fetr;
           case ET_QUAD:          
             fequ->SetVertexNumbers (ngel.Vertices());
-            fequ->SetOrderInner(order_facet[ei.Nr()]);
+            fequ->SetOrderInner(surface_order);
             fequ->ComputeNDof();
             return *fequ;
           
@@ -949,6 +974,7 @@ namespace ngcomp
       case ET_TRIG: return T_GetFE<ET_TRIG> (ei, alloc);      
       case ET_QUAD: return T_GetFE<ET_QUAD> (ei, alloc);
       case ET_TET: return T_GetFE<ET_TET>   (ei, alloc);
+      case ET_PRISM: return T_GetFE<ET_PRISM> (ei, alloc);
       
       case ET_HEX: return T_GetFE<ET_HEX>   (ei, alloc);
       default:

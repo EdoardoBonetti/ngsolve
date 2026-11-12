@@ -126,21 +126,39 @@ namespace ngcomp
       */
     }
     
-    /*
-    using DiffOp<DiffOpIdHDivDiv<D> >::ApplySIMDIR;    
-    static void ApplySIMDIR (const FiniteElement & bfel, const SIMD_BaseMappedIntegrationRule & mir,
+    using DiffOp<DiffOpNormalComponentHDiv<D> >::ApplySIMDIR;
+    static void ApplySIMDIR (const FiniteElement & bfel, const SIMD_BaseMappedIntegrationRule & bmir,
                              BareSliceVector<double> x, BareSliceMatrix<SIMD<double>> y)
     {
-      dynamic_cast<const HDivDivFiniteElement<D>&> (bfel).Evaluate_Matrix (mir, x, y);
+      auto & mir = static_cast<const SIMD_MappedIntegrationRule<D,D>&> (bmir);
+      STACK_ARRAY(SIMD<double>, mem, D*mir.Size());
+      FlatMatrix<SIMD<double>> val(D, mir.Size(), mem);
+      static_cast<const HDivFiniteElement<D>&> (bfel).Evaluate (mir, x, val);
+      for (size_t i = 0; i < mir.Size(); i++)
+        {
+          Vec<D,SIMD<double>> n = mir[i].GetNV();
+          SIMD<double> sum = 0.0;
+          for (int k = 0; k < D; k++)
+            sum += val(k,i) * n(k);
+          y(0,i) = sum;
+        }
     }
 
-    using DiffOp<DiffOpIdHDivDiv<D> >::AddTransSIMDIR;        
-    static void AddTransSIMDIR (const FiniteElement & bfel, const SIMD_BaseMappedIntegrationRule & mir,
+    using DiffOp<DiffOpNormalComponentHDiv<D> >::AddTransSIMDIR;
+    static void AddTransSIMDIR (const FiniteElement & bfel, const SIMD_BaseMappedIntegrationRule & bmir,
                                 BareSliceMatrix<SIMD<double>> y, BareSliceVector<double> x)
     {
-      dynamic_cast<const HDivDivFiniteElement<D>&> (bfel).AddTrans_Matrix (mir, y, x);
-    }    
-    */
+      auto & mir = static_cast<const SIMD_MappedIntegrationRule<D,D>&> (bmir);
+      STACK_ARRAY(SIMD<double>, mem, D*mir.Size());
+      FlatMatrix<SIMD<double>> val(D, mir.Size(), mem);
+      for (size_t i = 0; i < mir.Size(); i++)
+        {
+          Vec<D,SIMD<double>> n = mir[i].GetNV();
+          for (int k = 0; k < D; k++)
+            val(k,i) = y(0,i) * n(k);
+        }
+      static_cast<const HDivFiniteElement<D>&> (bfel).AddTrans (mir, val, x);
+    }
   };
 
 
@@ -167,6 +185,7 @@ namespace ngcomp
     DefineDefineFlag("noprint");
     DefineDefineFlag("variableorder"); 
     DefineDefineFlag("hodivfree"); 
+    DefineDefineFlag("biortho");
 
     DefineDefineFlag("RT");
     for (auto et : { ET_TRIG, ET_QUAD, ET_TET, ET_PRISM, ET_PYRAMID, ET_HEX })
@@ -243,6 +262,7 @@ namespace ngcomp
     print = flags.GetDefineFlag("print"); 
 
     ho_div_free = flags.GetDefineFlag("hodivfree"); 
+    biortho = flags.GetDefineFlag("biortho");
     fixed_order = flags.GetDefineFlag ("fixedorder");
     hdiv_ndof::SetupRT (flags, order, et_RT);
     
@@ -254,9 +274,6 @@ namespace ngcomp
     uniform_order_facet = int (flags.GetNumFlag ("orderfacet", -1));
 
 
-    auto one = make_shared<ConstantCoefficientFunction> (1);
-    // integrator[VOL]= GetIntegrators().CreateBFI("masshdiv", ma->GetDimension(), one);
-    // integrator[BND] = GetIntegrators().CreateBFI("robinhdiv", ma->GetDimension(), one);
     
     if (ma->GetDimension() == 2)
       {
@@ -334,6 +351,9 @@ namespace ngcomp
     for (auto et : { ET_TRIG, ET_QUAD, ET_TET, ET_PRISM, ET_PYRAMID, ET_HEX })
       docu.Arg(hdiv_ndof::RTFlagName(et)) = "bool = unset\n"
         "  RT for this element type, overrides 'RT'";
+    docu.Arg("biortho") = "bool = False\n"
+      "  trig and tet cells: basis of Haubold, Beuchler, Schoeberl (arXiv 2609.28345),\n"
+      "  standard dual moments";
     docu.Arg("discontinuous") = "bool = False\n"
       "  Create discontinuous HDiv space";
     docu.Arg("hodivfree") = "bool = False\n"
@@ -348,7 +368,7 @@ namespace ngcomp
   }
   
 
-  shared_ptr<FESpace> HDivHighOrderFESpace :: CreateDivergenceSpace() const
+  shared_ptr<FESpace> HDivHighOrderFESpace :: CreateDivergenceSpace(Flags l2flags) const
   {
     auto divorder = [&](ElementId ei)
     {
@@ -357,8 +377,10 @@ namespace ngcomp
       return et_RT[ma->GetElType(ei)] ? p : max(p-1, 0);
     };
 
-    Flags l2flags;
     if (iscomplex) l2flags.SetFlag("complex");
+    // element constants are not controlled by local velocity dofs: keep them global for condensation
+    if (!l2flags.GetDefineFlagX("lowest_order_wb").IsFalse())
+      l2flags.SetFlag("lowest_order_wb");
     int minorder = std::numeric_limits<int>::max(), maxorder = 0;
     for (auto ei : ma->Elements(VOL))
       if (DefinedOn(ei))
@@ -398,11 +420,11 @@ namespace ngcomp
     return CreateCompanionSpace(*this, "facet", flags);
   }
 
-  shared_ptr<FESpace> HDivHighOrderFESpace :: CreateStressSpace (Flags flags, bool weaksym) const
+  shared_ptr<FESpace> HDivHighOrderFESpace :: CreateStressSpace (Flags flags) const
   {
-    // MCS stress space HCurlDiv(orderfacet k-1, orderinner k) for HDiv(k), BDM or RT;
-    // RT1 on trigs needs orderinner 2; weaksym adds GG bubbles on simplices
-    // (trig RT2 locks without)
+    // MCS stress space HCurlDiv(orderfacet k-1, orderinner k) for HDiv(k), BDM or RT,
+    // also for the weakly symmetric formulation;
+    // RT1 on trigs: orderinner 1 + GG bubbles (cheaper than orderinner 2)
     if (var_order)
       throw Exception("HDiv::CreateStressSpace: only uniform order is supported");
     if (ma->GetDimension() != 2 && ma->GetDimension() != 3)
@@ -414,16 +436,9 @@ namespace ngcomp
     if (types.empty())
       throw Exception("HDiv::CreateStressSpace: no elements");
     for (auto et : types)
-      if (et != ET_TRIG && et != ET_QUAD && et != ET_TET && et != ET_HEX)
+      if (et != ET_TRIG && et != ET_QUAD && et != ET_TET && et != ET_PRISM && et != ET_HEX)
         throw Exception(string("HDiv::CreateStressSpace: element type ")+ToString(et)+" is not supported");
 
-    bool simplices = types.count(ET_TRIG) || types.count(ET_TET);
-    if (weaksym && simplices && !flags.GetDefineFlagX("GGbubbles").IsFalse())
-      {
-        if (types.count(ET_HEX))
-          throw Exception("HDiv::CreateStressSpace: weaksym needs GGbubbles on tets, not available on hexes");
-        flags.SetFlag("GGbubbles");
-      }
     if (flags.NumFlagDefined("order"))
       return CreateCompanionSpace(*this, "hcurldiv", flags);
 
@@ -431,8 +446,13 @@ namespace ngcomp
     if (k < 1)
       throw Exception("HDiv::CreateStressSpace: needs order >= 1");
     int inner = k;
-    if (k == 1 && types.count(ET_TRIG) && et_RT[ET_TRIG] && !flags.GetDefineFlag("GGbubbles"))
-      inner = 2;
+    if (k == 1 && types.count(ET_TRIG) && et_RT[ET_TRIG])
+      {
+        if (flags.GetDefineFlagX("GGbubbles").IsFalse())
+          inner = 2;
+        else
+          flags.SetFlag("GGbubbles");
+      }
     flags.SetFlag("order", k-1);
     if (!flags.NumFlagDefined("orderinner"))
       flags.SetFlag("orderinner", inner);
@@ -773,13 +793,10 @@ namespace ngcomp
             if (highest_order_dc)
               switch (et)
                 {
-                case ET_TET: case ET_PYRAMID:
+                case ET_TET: case ET_PYRAMID: case ET_PRISM: case ET_HEX:
                   for (auto f : ma->GetElFacets(i))
                     if (!boundary_facet[f])
                       inci += (ma->GetFacePNums(f).Size()==3) ? order_facet[f][0]+1 : order_facet[f][0]+order_facet[f][1]+1;
-                  break;
-                case ET_PRISM:
-                  inci += 2*(p[0]+1)+3*(p[0]+p[2]+1);
                   break;
                 default:
                   break;
@@ -793,26 +810,28 @@ namespace ngcomp
         
         if (highest_order_dc)
           {
-            dc_pairs.SetSize ((order+1)*ma->GetNFacets());
+            Array<int> first_dc(nfa+1);
+            first_dc[0] = 0;
+            for (size_t f = 0; f < nfa; f++)
+              {
+                int ndc = 0;
+                if (!boundary_facet[f])
+                  ndc = (ma->GetFacePNums(f).Size()==3) ? order_facet[f][0]+1 : order_facet[f][0]+order_facet[f][1]+1;
+                first_dc[f+1] = first_dc[f] + ndc;
+              }
+            dc_pairs.SetSize (first_dc[nfa]);
             dc_pairs = IVec<2> (-1,-1);
             
             for (int i = 0; i < ma->GetNE(); i++)
               {
                 ElementId ei(VOL,i);
-                auto fnums = ma->GetElFacets (ei);
-		int di = first_inner_dof[i]; // +k*(order+1);
-		    
-                for (int k = 0; k < fnums.Size(); k++)
-		  if (!boundary_facet[fnums[k]])
-		    {
-		      int base = fnums[k]*(order+1);
-		      
-		      for (int l = 0; l < order+1; l++)
-			{
-			  dc_pairs[base+l][1] = dc_pairs[base+l][0];
-			  dc_pairs[base+l][0] = di++;
-			}
-		    }
+		int di = first_inner_dof[i];
+                for (auto f : ma->GetElFacets (ei))
+                  for (int l = first_dc[f]; l < first_dc[f+1]; l++)
+                    {
+                      dc_pairs[l][1] = dc_pairs[l][0];
+                      dc_pairs[l][0] = di++;
+                    }
               }
           }
         else
@@ -990,7 +1009,11 @@ namespace ngcomp
         hofe -> SetOrderFacet (order_facet[ngel.Faces()]);
         break;
       }
+    if constexpr (ET == ET_TRIG || ET == ET_TET)
+      hofe -> SetBiortho (biortho);
     hofe -> ComputeNDof();
+    if (biortho && hofe->Order() >= 64)
+      throw Exception ("HDiv biortho: order must be < 64");
 
     if constexpr (ET == ET_TRIG || ET == ET_TET)
       if (!ho_div_free && !onlyhdiv)
@@ -1369,25 +1392,50 @@ namespace ngcomp
 		dnums += fanums;
 		
 		int firstel = eldofs.First();
+                ELEMENT_TYPE et = ma->GetElType(ei);
 		
 		for(int i = 0; i < fanums.Size(); i++)
 		  {
 		    int firstfa = GetFacetDofs(fanums[i]).First();
+                    auto add = [&] (bool dc) { dnums.Append(dc ? firstel++ : firstfa++); };
 		    
-		    if (!boundary_facet[fanums[i]])
-		      {
-			for (int i = 0; i <= order-1; i++)
-			  {
-			    for(int j = 0; j < order-i-1; j++)
-			      dnums.Append(firstfa++);
-			    dnums.Append(firstel++);
-			  }
-			for (int i = 0; i < order-1; i++)
-			  dnums.Append(firstfa++);
-			dnums.Append(firstel++);
-		      }
-		    else
+		    if (boundary_facet[fanums[i]])
 		      dnums += GetFacetDofs (fanums[i]);
+                    else if (ElementTopology::GetFaceType(et, i) == ET_TRIG)
+		      {
+                        int p = order_facet[fanums[i]][0];
+			for (int k = 0; k <= p-1; k++)
+                          for (int l = 0; l <= p-1-k; l++)
+                            add (l == p-1-k);
+                        for (int j = 0; j <= p-1; j++)
+                          add (j == p-1);
+		      }
+                    else if (et == ET_PRISM || et == ET_PYRAMID || et == ET_HEX)
+                      {
+                        // as HDivHighOrderFE_Shape: a p0 x p1 block, ordered by the
+                        // vertex numbers, then p0 and p1 edge-type shapes
+                        IVec<2> p = order_facet[fanums[i]];
+                        bool k_outer = true;
+                        if (et == ET_PRISM)
+                          {
+                            auto vnums = ma->GetElVertices(ei);
+                            auto face = ElementTopology::GetFaces(ET_PRISM)[i];
+                            int fmax = 0;
+                            for (int j = 1; j < 4; j++)
+                              if (vnums[face[j]] < vnums[face[fmax]]) fmax = j;
+                            k_outer = vnums[face[fmax^1]] < vnums[face[3-fmax]];
+                          }
+                        int nouter = k_outer ? p[0] : p[1], ninner = k_outer ? p[1] : p[0];
+                        for (int a = 0; a < nouter; a++)
+                          for (int b = 0; b < ninner; b++)
+                            add (a == nouter-1 || b == ninner-1);
+                        for (int j = 0; j < p[0]; j++)
+                          add (j == p[0]-1);
+                        for (int j = 0; j < p[1]; j++)
+                          add (j == p[1]-1);
+                      }
+                    else
+                      throw Exception ("HDiv highest_order_dc: quad faces not implemented for this element type");
 		  }
 		dnums += IntRange (firstel, eldofs.Next());
 	      }

@@ -515,6 +515,7 @@ public:
     Matrix<bool> nonzeros;    // do components interact ?
     Matrix<bool> nonzeros_deriv;   // do components interact ? 
     Matrix<bool> nonzeros_proxies; // do proxies interact ?
+    Matrix<bool> nonzeros_deriv_proxies; // do proxies interact in the linearization ?
     Matrix<bool> diagonal_proxies; // do proxies interact diagonally ?
     Matrix<bool> same_diffops; // are diffops the same ? 
     bool elementwise_constant;
@@ -606,6 +607,20 @@ public:
 				 FlatVector<Complex> elveclin,
                                  FlatMatrix<Complex> elmat,
                                  LocalHeap & lh) const override;
+
+    NGS_DLL_HEADER virtual void 
+    CalcLinearizedElementMatrixAdd (const FiniteElement & fel,
+                                    const ElementTransformation & trafo, 
+                                    FlatVector<double> elveclin,
+                                    FlatMatrix<double> elmat,
+                                    bool & symmetric_so_far,
+                                    LocalHeap & lh) const override;
+
+    void CalcLinearizedElementMatrixAddVOL (const FiniteElement & fel,
+                                            const ElementTransformation & trafo, 
+                                            FlatVector<double> elveclin,
+                                            FlatMatrix<double> elmat,
+                                            LocalHeap & lh) const;
 
     template<typename SCAL> void
     T_CalcLinearizedElementMatrixFrozen (const FiniteElement & fel,

@@ -61,6 +61,16 @@ namespace ngfem
     virtual void CalcMappedDivShape (const SIMD_BaseMappedIntegrationRule & bmir, 
 				     BareSliceMatrix<SIMD<double>> divshapes) const = 0;    
 
+    virtual void EvaluateDiv (const SIMD_BaseMappedIntegrationRule & ir,
+                              BareSliceVector<> coefs,
+                              BareSliceMatrix<SIMD<double>> values) const
+    { throw ExceptionNOSIMD("HCurlDivFiniteElement::EvaluateDiv not implemented"); }
+
+    virtual void AddDivTrans (const SIMD_BaseMappedIntegrationRule & ir,
+                              BareSliceMatrix<SIMD<double>> values,
+                              BareSliceVector<> coefs) const
+    { throw ExceptionNOSIMD("HCurlDivFiniteElement::AddDivTrans not implemented"); }
+
 
     virtual void CalcDualShape (const BaseMappedIntegrationPoint & bmip, BareSliceMatrix<> shape) const = 0;    
     virtual void CalcDualShape (const SIMD_BaseMappedIntegrationRule & bmir, BareSliceMatrix<SIMD<double>> shape) const = 0;
@@ -109,6 +119,14 @@ namespace ngfem
 
     virtual void CalcMappedDivShape (const SIMD_BaseMappedIntegrationRule & bmir, 
 				     BareSliceMatrix<SIMD<double>> divshapes) const override { ; }
+
+    virtual void EvaluateDiv (const SIMD_BaseMappedIntegrationRule & ir,
+                              BareSliceVector<> coefs,
+                              BareSliceMatrix<SIMD<double>> values) const override { ; }
+
+    virtual void AddDivTrans (const SIMD_BaseMappedIntegrationRule & ir,
+                              BareSliceMatrix<SIMD<double>> values,
+                              BareSliceVector<> coefs) const override { ; }
              
     virtual void CalcDualShape (const BaseMappedIntegrationPoint & bmip, BareSliceMatrix<> shape) const override {;}
     virtual void CalcDualShape (const SIMD_BaseMappedIntegrationRule & bmir, BareSliceMatrix<SIMD<double>> shape) const override {;}
@@ -525,115 +543,120 @@ namespace ngfem
     }
 
 
+    // curved elements: mapped divergence = DivShape + F Shape, F from the
+    // second derivatives of the element mapping
+    Mat<DIM,DIM*DIM,SIMD<double>> CurvedDivCorrection (const SIMD_MappedIntegrationRule<DIM,DIM> & mir,
+                                                       size_t i) const
+    {
+      auto mip = mir[i];
+      Mat<DIM,DIM,SIMD<double>> jac = mip.GetJacobian();
+      Mat<DIM,DIM,SIMD<double>> inv_jac = mip.GetJacobianInverse();
+
+      Vec<DIM, Mat<DIM,DIM,SIMD<double>>> hesse;
+      mir.GetTransformation().CalcHesse (mir.IR()[i], hesse);
+
+      Vec<DIM, Mat<DIM,DIM,SIMD<double>>> hesseinvT;
+      Vec<DIM, Mat<DIM,DIM,SIMD<double>>> dd_of_F_xi;
+      Vec<DIM, Mat<DIM,DIM,SIMD<double>>> dd_of_FinvT_xi;
+
+      //revert ordering of CalcHesse
+      //dd_of_J_xi contains der derivative of the Jacobian F with respect to x_i
+      for (int l = 0; l < DIM; l++)
+        for (int j = 0; j < DIM; j++)
+          for (int k = 0; k < DIM; k++)
+            dd_of_F_xi[l](j,k) = hesse[j](l,k);
+
+      //use the formula d_xi(F^-T) = - F^-T * Trans(d_xi(F)) * F^-T
+      for (int l = 0; l < DIM; l++)
+        dd_of_FinvT_xi[l] = -Trans(inv_jac) * Trans(dd_of_F_xi[l]) * Trans(inv_jac);
+
+      //reorder such that hesseinvT contains derivatives in all directions x_i of one component
+      for (int l = 0; l < DIM; l++)
+        for (int j = 0; j < DIM; j++)
+          for (int k = 0; k < DIM; k++)
+            hesseinvT[l](j,k) = dd_of_FinvT_xi[j](l,k);
+
+      //This comes from the formula of div(sigma) on curved elements
+      Mat<DIM,DIM*DIM,SIMD<double>> F;
+      for (int k = 0; k < DIM; k++)
+        F.Row(k) = (jac * Trans(hesseinvT[k]) * inv_jac).AsVector();
+      return F;
+    }
+
+    // calls f(nr, val) for every shape function at point i, val provides DivShape() and Shape()
+    template <typename F>
+    void T_CalcDivShape (const SIMD_MappedIntegrationRule<DIM,DIM> & mir, size_t i, F f) const
+    {
+      Vec<DIM,AutoDiff<DIM,SIMD<double>>> adp = mir[i];
+      Vec<DIM,AutoDiffDiff<DIM,SIMD<double>>> addp;
+      for (int j = 0; j < DIM; j++)
+        {
+          addp[j] = adp[j].Value();
+          addp[j].LoadGradient(&adp[j].DValue(0));
+        }
+      Cast() -> T_CalcShape (TIP<DIM,AutoDiffDiff<DIM,SIMD<double>>>(addp), SBLambda(f));
+    }
+
     virtual void CalcMappedDivShape (const SIMD_BaseMappedIntegrationRule & bmir, 
                       BareSliceMatrix<SIMD<double>> divshapes) const override
     {
       auto & mir = static_cast<const SIMD_MappedIntegrationRule<DIM,DIM>&> (bmir);
+      bool curved = mir.GetTransformation().IsCurvedElement();
+      for (size_t i = 0; i < mir.Size(); i++)
+        {
+          Mat<DIM,DIM*DIM,SIMD<double>> F(0.0);
+          if (curved) F = CurvedDivCorrection (mir, i);
+          T_CalcDivShape (mir, i, [&] (int nr, auto val)
+                          {
+                            Vec<DIM,SIMD<double>> divshape = val.DivShape();
+                            if (curved)
+                              divshape += F * Vec<DIM*DIM,SIMD<double>> (val.Shape());
+                            divshapes.Rows(nr*DIM,(nr+1)*DIM).Col(i).Range(0,DIM) = divshape;
+                          });
+        }
+    }
 
-      if(!mir.GetTransformation().IsCurvedElement()) // non-curved element
-      {		
-	for (size_t i = 0; i < mir.Size(); i++)
-	{
-	  /*
-          auto jacinv = mir[i].GetJacobianInverse();
-          auto d = mir[i].GetJacobiDet();
-          
-          Vec<DIM,SIMD<double>> vec;
-          SIMD<double> mem[DIM*DIM_STRESS];
-          FlatMatrix<SIMD<double>> trans(DIM,DIM,&mem[0]);
-          trans = 1/d*Trans(jacinv);
-	  */
-	  
-          //Vec<DIM,AutoDiff<DIM,SIMD<double>>> adp = mir.ip()[i];
-	  Vec<DIM,AutoDiff<DIM,SIMD<double>>> adp = mir[i];
-	  Vec<DIM,AutoDiffDiff<DIM,SIMD<double>>> addp;
-	  for (int j=0; j<DIM; j++)
-	    {
-	      addp[j] = adp[j].Value();
-	      addp[j].LoadGradient(&adp[j].DValue(0));
-	    }
-	  Cast() -> T_CalcShape
-            (TIP<DIM,AutoDiffDiff<DIM,SIMD<double>>>(addp),
-             //SBLambda([divshapes,i,trans](int j, auto val)
-	     SBLambda([divshapes,i](int j, auto val)
-                      {
-			//divshapes.Rows(j*DIM,(j+1)*DIM).Col(i).Range(DIM) = trans * val.DivShape();
-                        divshapes.Rows(j*DIM,(j+1)*DIM).Col(i).Range(0,DIM) = val.DivShape();
-                      }));
-	}
-      }
-      else
-  
-	{	  
-	  //throw ExceptionNOSIMD(string("HCurlDiv - CalcMappedDivShape SIMD only for noncurved elements"));
-	  for (size_t i = 0; i < mir.Size(); i++)
-          {
-	    auto mip = mir[i];
-	    Vec<DIM,AutoDiff<DIM,SIMD<double>>> adp = mir[i];
-	    Mat<DIM,DIM,SIMD<double>> jac = mip.GetJacobian();
-	    Mat<DIM,DIM,SIMD<double>> inv_jac = mip.GetJacobianInverse();        
-	    Mat<DIM,DIM,SIMD<double>> F_HFinvT_Finv[3];
+    virtual void EvaluateDiv (const SIMD_BaseMappedIntegrationRule & bmir,
+                              BareSliceVector<> coefs,
+                              BareSliceMatrix<SIMD<double>> values) const override
+    {
+      auto & mir = static_cast<const SIMD_MappedIntegrationRule<DIM,DIM>&> (bmir);
+      bool curved = mir.GetTransformation().IsCurvedElement();
+      for (size_t i = 0; i < mir.Size(); i++)
+        {
+          Vec<DIM,SIMD<double>> sumdiv(0.0);
+          Vec<DIM*DIM,SIMD<double>> sumshape(0.0);
+          T_CalcDivShape (mir, i, [&] (int nr, auto val)
+                          {
+                            sumdiv += coefs(nr) * Vec<DIM,SIMD<double>> (val.DivShape());
+                            if (curved)
+                              sumshape += coefs(nr) * Vec<DIM*DIM,SIMD<double>> (val.Shape());
+                          });
+          if (curved)
+            sumdiv += CurvedDivCorrection (mir, i) * sumshape;
+          values.Col(i).Range(0,DIM) = sumdiv;
+        }
+    }
 
-	    Vec<DIM, Mat<DIM,DIM,SIMD<double>>> hesse;
-            mir.GetTransformation().CalcHesse (mir.IR()[i], hesse);
-
-	    Vec<DIM, Mat<DIM,DIM,SIMD<double>>> hesseinvT;	    
-	    Vec<DIM, Mat<DIM,DIM,SIMD<double>>> dd_of_F_xi;
-	    Vec<DIM, Mat<DIM,DIM,SIMD<double>>> dd_of_FinvT_xi;
-
-	    //revert ordering of CalcHesse
-	    //dd_of_J_xi contains der derivative of the Jacobian F with respect to x_i
-	    for (int l = 0; l < DIM; l++)
-	      {
-		for (int j = 0; j < DIM; j++)
-		  for (int k = 0; k < DIM; k++)
-		    dd_of_F_xi[l](j,k)=hesse[j](l,k);
-	      }
-
-	    //use the formula d_xi(F^-T) = - F^-T * Trans(d_xi(F)) * F^-T 
-	    for (int l = 0; l < DIM; l++)
-	      dd_of_FinvT_xi[l] = -Trans(inv_jac) * Trans(dd_of_F_xi[l]) * Trans(inv_jac);
-
-	    //reorder such that hesseinvT contains derivatives in all directions x_i of one component
-	    for (int l = 0; l < DIM; l++)
-	      {
-		for (int j = 0; j < DIM; j++)
-		  for (int k = 0; k < DIM; k++)
-		    hesseinvT[l](j,k) = dd_of_FinvT_xi[j](l,k);
-	      }	    	    
-
-	    //This comes from the formula of div(sigma) on curved elements
-	    for(int j=0; j<DIM; j++)	    
-	      F_HFinvT_Finv[j] = jac * Trans(hesseinvT[j]) *  inv_jac;
-	    
-
-	    //Vec<DIM,AutoDiff<DIM,SIMD<double>>> adp = mir[i];
-	    Vec<DIM,AutoDiffDiff<DIM,SIMD<double>>> addp;
-
-	    for (int j=0; j<DIM; j++)
-	    {
-	      addp[j] = adp[j].Value();
-	      addp[j].LoadGradient(&adp[j].DValue(0));
-	    }
-	    
-	    Cast() -> T_CalcShape (TIP<DIM,AutoDiffDiff<DIM, SIMD<double>>> (addp),SBLambda([&](int nr,auto val)
-									      {
-										BareSliceVector<SIMD<double>> divshape = divshapes.Rows(nr*DIM,(nr+1)*DIM).Col(i);
-										Vec<DIM,SIMD<double>> div1 = val.DivShape();										
-										Vec<DIM*DIM, SIMD<double>> matshape = val.Shape();				    
-				    
-										for(int k=0; k<DIM; k++)
-										  {
-										    SIMD<double> sum = div1(k);
-										    for(int j=0; j<DIM*DIM; j++)
-										      sum += F_HFinvT_Finv[k](j) * matshape(j);
-										    divshape(k) = sum;
-										  }
-									      }));
-	    
-	  }
-	  
-	}
+    virtual void AddDivTrans (const SIMD_BaseMappedIntegrationRule & bmir,
+                              BareSliceMatrix<SIMD<double>> values,
+                              BareSliceVector<> coefs) const override
+    {
+      auto & mir = static_cast<const SIMD_MappedIntegrationRule<DIM,DIM>&> (bmir);
+      bool curved = mir.GetTransformation().IsCurvedElement();
+      for (size_t i = 0; i < mir.Size(); i++)
+        {
+          Vec<DIM,SIMD<double>> v = values.Col(i).Range(0,DIM);
+          Vec<DIM*DIM,SIMD<double>> w(0.0);
+          if (curved) w = Trans(CurvedDivCorrection (mir, i)) * v;
+          T_CalcDivShape (mir, i, [&] (int nr, auto val)
+                          {
+                            SIMD<double> sum = InnerProduct (v, Vec<DIM,SIMD<double>> (val.DivShape()));
+                            if (curved)
+                              sum += InnerProduct (w, Vec<DIM*DIM,SIMD<double>> (val.Shape()));
+                            coefs(nr) += HSum(sum);
+                          });
+        }
     }
 
     virtual void CalcDualShape (const BaseMappedIntegrationPoint & bmip, BareSliceMatrix<> shape) const override
@@ -1171,7 +1194,7 @@ namespace ngfem
       int ii = 0;
       
       int maxorder_facet =
-        max2(order_facet[0],max2(order_facet[1],order_facet[2]));
+        max2(order_facet[0],max2(order_facet[1],max2(order_facet[2],order_facet[3])));
 
       const FACE * faces = ElementTopology::GetFaces(ET_TET).Data();
        
@@ -1190,7 +1213,7 @@ namespace ngfem
 
           AutoDiff<3,T> ls = ddlami[fav[0]], le = ddlami[fav[1]], lt = ddlami[fav[2]];
 	  
-	  DubinerBasis::Eval (maxorder_facet, ls, le, ha);
+	  DubinerBasis::Eval (p, ls, le, ha);  // DubinerBasis is not hierarchical
 
           for (int l = 0; l < (p+1)*(p+2)/2.0; l++)
 	    {	      
@@ -1382,7 +1405,392 @@ namespace ngfem
     }
   };
 
-  template <> class HCurlDivFE<ET_HEX> : public T_HCurlDivFE<ET_HEX> 
+  /**
+     The stored facet order is the actual polynomial degree of the
+     normal-tangential trace: P_p(F)^2 on a horizontal triangular facet
+     and Q_{p,p}(F)^2 on a vertical quadrilateral facet.
+     GG bubbles are not used on prisms (weak symmetry is stable without).
+  */
+  template <> class HCurlDivFE<ET_PRISM> : public T_HCurlDivFE<ET_PRISM>
+  {
+  public:
+    using T_HCurlDivFE<ET_PRISM>::T_HCurlDivFE;
+
+    static int GetNFacetDofs (ELEMENT_TYPE facet_type, int p)
+    {
+      if (p < 0)
+        throw Exception("HCurlDiv prism trace requires orderfacet >= 0");
+
+      switch (facet_type)
+        {
+        case ET_TRIG:
+          // P_p(F)^2.
+          return (p+1)*(p+2);
+        case ET_QUAD:
+          // Q_{p,p}(F)^2.
+          return 2*(p+1)*(p+1);
+        default:
+          throw Exception("Illegal facet type in HCurlDivFE<ET_PRISM>");
+        }
+    }
+
+    static int GetNInnerDofs (int k)
+    {
+      return (k+2)*(4*k*k+8*k+2);
+    }
+
+    static int GetNTraceDofs (int /* order_trace */)
+    {
+      throw Exception("additional trace bubbles are not part of the HCurlDiv prism basis");
+    }
+
+
+    virtual void ComputeNDof() override
+    {
+      order = 0;
+      ndof = 0;
+
+      for (int i = 0; i < ET_trait<ET_PRISM>::N_FACET; i++)
+        {
+          int p = order_facet[i];
+          ELEMENT_TYPE facet_type = ET_trait<ET_PRISM>::FaceType(i);
+          ndof += GetNFacetDofs(facet_type, p);
+
+          // Facet extensions contain one additional linear factor in the
+          // direction normal to the facet.
+          int facet_degree = p+1;
+          order = max2(order, facet_degree);
+        }
+
+      ndof += GetNInnerDofs(order_inner);
+      order = max2(order, order_inner+1);
+
+      if (order_trace > -1)
+        {
+          ndof += GetNTraceDofs(order_trace);
+          order = max2(order, order_trace);
+        }
+
+    }
+
+    // reference matrices of the shapes, sigma = F^{-T} (poly*S) F^T / J
+    template <typename TA>
+    static void RefMatrices (TA xx, TA yy, Mat<3,3,TA> (&sz0)[3], Mat<3,3,TA> (&sz1)[3],
+                             Mat<3,3,TA> (&sx)[2], Mat<3,3,TA> & sxz)
+    {
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+          {
+            sxz(i,j) = 0.0;
+            for (int m = 0; m < 3; m++)
+              {
+                sz0[m](i,j) = 0.0;
+                sz1[m](i,j) = 0.0;
+              }
+            for (int l = 0; l < 2; l++)
+              sx[l](i,j) = 0.0;
+          }
+
+      sz0[0](0,0) = -0.5;
+      sz0[0](1,1) =  0.5;
+      sz1[0](2,0) = xx;
+      sz1[0](2,1) = yy;
+
+      sz0[1](0,0) =  0.5;
+      sz0[1](1,0) =  1.0;
+      sz0[1](1,1) = -0.5;
+      sz1[1](2,0) = xx-1.0;
+      sz1[1](2,1) = yy;
+
+      sz0[2](0,0) =  0.5;
+      sz0[2](0,1) = -1.0;
+      sz0[2](1,1) = -0.5;
+      sz1[2](2,0) = xx;
+      sz1[2](2,1) = yy-1.0;
+
+      sx[0](0,2) = 1.0;
+      sx[1](1,2) = 1.0;
+      sxz(0,0) = -0.5;
+      sxz(1,1) = -0.5;
+      sxz(2,2) =  1.0;
+    }
+
+    // quad face fa: hex trace of grad(a) o (grad xi x grad eta) over trace of sz0[m] (ch), sz1[m] (cv),
+    // xi = sigma[f0]-sigma[f1], eta = sigma[f0]-sigma[f3]; returns whether xi is horizontal
+    bool QuadFaceScaling (int fa, int m, double & ch, double & cv) const
+    {
+      const POINT3D * verts = ElementTopology::GetVertices(ET_PRISM);
+      const FACE * faces = ElementTopology::GetFaces(ET_PRISM).Data();
+      IVec<4> f = ET_trait<ET_PRISM>::GetFaceSort(fa, vnums);
+      bool hor = f[0]/3 == f[1]/3;
+      auto gsig = [] (int v)
+        {
+          Vec<3> g(0, 0, v < 3 ? -1 : 1);
+          if (v%3 == 0) g(0) += 1;
+          else if (v%3 == 1) g(1) += 1;
+          else { g(0) -= 1; g(1) -= 1; }
+          return g;
+        };
+      Vec<3> gxi = gsig(f[0])-gsig(f[1]), geta = gsig(f[0])-gsig(f[3]);
+      Vec<3> N = Cross(gxi, geta);
+
+      int a = -1, b = -1;
+      Vec<3> mid(0.0);
+      for (int j = 0; j < 4; j++)
+        {
+          int v = faces[fa][j];
+          for (int d = 0; d < 3; d++) mid(d) += 0.25*verts[v][d];
+          if (v < 3) { if (a == -1) a = v; else b = v; }
+        }
+      Vec<3> th, tv(0,0,1);
+      for (int d = 0; d < 3; d++) th(d) = verts[b][d]-verts[a][d];
+      Vec<3> n = Cross(th, tv);
+
+      Mat<3,3> sz0[3], sz1[3], sx[2], sxz;
+      RefMatrices(mid(0), mid(1), sz0, sz1, sx, sxz);
+      Vec<3> gh = hor ? gxi : geta, gv = hor ? geta : gxi;
+      ch = InnerProduct(th,gh)*InnerProduct(N,n) / InnerProduct(th, Vec<3>(sz0[m]*n));
+      cv = InnerProduct(tv,gv)*InnerProduct(N,n) / InnerProduct(tv, Vec<3>(sz1[m]*n));
+      return hor;
+    }
+
+    // inner shapes as (polynomial, reference matrix), shared by shapes and dual shapes
+    template <typename TA, typename FUNC>
+    void InnerShapes (TA xx, TA yy, TA zz, Mat<3,3,TA> (&sz0)[3], Mat<3,3,TA> (&sz1)[3],
+                      Mat<3,3,TA> (&sx)[2], Mat<3,3,TA> & sxz, FUNC && add_shape) const
+    {
+      TA lamx[3] = { 1-xx-yy, xx, yy };
+      TA lamz[2] = { 1-zz, zz };
+      int k = order_inner;
+      ArrayMem<TA,20> polx(k+2), poly(k+2), zpol(k+2);
+      ScaledLegendrePolynomial(k+1,
+                               lamx[0]-lamx[1], lamx[0]+lamx[1],
+                               polx);
+      LegendrePolynomial::Eval(k+1, 1-2*lamx[2], poly);
+      LegendrePolynomial::Eval(k+1, 2*zz-1, zpol);
+
+      // B^z_{m,0}: P_x^k tensor P_z^k
+      for (int m = 0; m < 3; m++)
+        for (int i = 0; i <= k; i++)
+          for (int j = 0; i+j <= k; j++)
+            for (int l = 0; l <= k; l++)
+              add_shape(polx[i]*poly[j]*zpol[l]*lamx[m], sz0[m]);
+
+      // B^z_{m,1}: P_x^{k-1} tensor P_z^{k+1}
+      for (int m = 0; m < 2; m++)
+        for (int i = 0; i <= k-1; i++)
+          for (int j = 0; i+j <= k-1; j++)
+            for (int l = 0; l <= k+1; l++)
+              add_shape(polx[i]*poly[j]*zpol[l]*lamx[m], sz1[m]);
+
+      // B^x_l: P_x^{k+1} tensor P_z^{k-1}
+      for (int m = 0; m < 2; m++)
+        for (int i = 0; i <= k+1; i++)
+          for (int j = 0; i+j <= k+1; j++)
+            for (int l = 0; l <= k-1; l++)
+              add_shape(polx[i]*poly[j]*zpol[l]*lamz[0]*lamz[1], sx[m]);
+
+      // B^{xz}: P_x^k tensor P_z^k
+      for (int i = 0; i <= k; i++)
+        for (int j = 0; i+j <= k; j++)
+          for (int l = 0; l <= k; l++)
+            add_shape(polx[i]*poly[j]*zpol[l], sxz);
+    }
+
+    template <typename Tx, typename TFA>
+    void T_CalcShape (TIP<3,Tx> ip, TFA & shape) const
+    {
+      auto x = ip.x, y = ip.y, z = ip.z;
+      typedef decltype(x.Value()+x.Value()) T;
+      typedef AutoDiff<3,T> AD;
+
+      AD xx(x.Value(), &x.DValue(0));
+      AD yy(y.Value(), &y.DValue(0));
+      AD zz(z.Value(), &z.DValue(0));
+
+      // Barycentric coordinates in NGSolve's prism vertex ordering.  They
+      // are used for the common tetrahedron-prism triangular trace basis.
+      AD lami[6] = { xx, yy, 1-xx-yy, xx, yy, 1-xx-yy };
+      AD lamz[2] = { 1-zz, zz };
+
+      Vec<3,T> covariant[3];
+      for (int j = 0; j < 3; j++)
+        {
+          covariant[0](j) = xx.DValue(j);
+          covariant[1](j) = yy.DValue(j);
+          covariant[2](j) = zz.DValue(j);
+        }
+      Vec<3,T> piola[3] =
+        {
+          Cross(covariant[1], covariant[2]),
+          Cross(covariant[2], covariant[0]),
+          Cross(covariant[0], covariant[1])
+        };
+
+      Mat<3,3,AD> sz0[3], sz1[3], sx[2], sxz;
+      RefMatrices(xx, yy, sz0, sz1, sx, sxz);
+
+      int ii = 0;
+      auto add_shape = [&] (AD polynomial, const Mat<3,3,AD> & sigma_ref)
+        {
+          Mat<3,3,AD> sigma;
+          for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+              {
+                sigma(i,j) = 0.0;
+                for (int r = 0; r < 3; r++)
+                  for (int c = 0; c < 3; c++)
+                    sigma(i,j) += polynomial * sigma_ref(r,c)
+                      * covariant[r](i) * piola[c](j);
+              }
+          shape[ii++] = HCurlDivPrismPolynomialShape(sigma);
+        };
+
+      // Horizontal triangular facets: P_p(F)^2.  This is the same oriented
+      // trace basis as on tetrahedra.  Only the extension into the volume is
+      // different: lamz[fa] equals one on the selected horizontal facet and
+      // vanishes on the opposite one.
+      for (int fa = 0; fa < 2; fa++)
+        {
+          int p = order_facet[fa];
+          IVec<4> fav = ET_trait<ET_PRISM>::GetFaceSort(fa, vnums);
+          AD ls = lami[fav[0]];
+          AD le = lami[fav[1]];
+          AD lt = lami[fav[2]];
+
+          ArrayMem<AD,20> facet_polynomials((p+1)*(p+2)/2);
+          DubinerBasis::Eval(p, ls, le, facet_polynomials);
+
+          for (int l = 0; l < (p+1)*(p+2)/2; l++)
+            {
+              AD extension = lamz[fa]*facet_polynomials[l];
+              shape[ii++] = T_Dl1_o_Dl2xDl3_v<T>(le,ls,lt,extension);
+              shape[ii++] = T_Dl1_o_Dl2xDl3_v<T>(ls,lt,le,extension);
+            }
+        }
+
+      // Vertical quadrilateral facets: Q_{p,p}(F)^2, same nt-traces as on hexes
+      AD muz[6] = { 1-zz, 1-zz, 1-zz, zz, zz, zz };
+      int paper_vertex[3] = { 2, 0, 1 };
+      for (int fa = 2; fa < 5; fa++)
+        {
+          int p = order_facet[fa];
+          int m = paper_vertex[fa-2];
+          double ch, cv;
+          bool hor = QuadFaceScaling (fa, m, ch, cv);
+          IVec<4> f = ET_trait<ET_PRISM>::GetFaceSort(fa, vnums);
+          int fh = hor ? f[1] : f[3], fv = hor ? f[3] : f[1];
+
+          ArrayMem<AD,20> hpol(p+2), vpol(p+2);
+          ScaledLegendrePolynomial(p, lami[f[0]]-lami[fh], lami[f[0]]+lami[fh], hpol);
+          LegendrePolynomial::Eval(p, muz[f[0]]-muz[fv], vpol);
+          auto & xipol = hor ? hpol : vpol;
+          auto & etapol = hor ? vpol : hpol;
+
+          for (int j = 0; j <= p; j++)
+            for (int k = 0; k <= p; k++)
+              {
+                AD w = etapol[j]*xipol[k];
+                if (hor)
+                  {
+                    add_shape(ch*w, sz0[m]);
+                    add_shape(cv*w, sz1[m]);
+                  }
+                else
+                  {
+                    add_shape(cv*w, sz1[m]);
+                    add_shape(ch*w, sz0[m]);
+                  }
+              }
+        }
+
+      InnerShapes(xx, yy, zz, sz0, sz1, sx, sxz, add_shape);
+
+      if (ii != ndof)
+        throw Exception("inconsistent HCurlDiv prism shape count: got "
+                        +ToString(ii)+", expected "+ToString(ndof));
+    }
+
+    // facet duals: sigma_nt moments against P_p(F)^2 (trig) and Q_p(F)^2 (quad),
+    // inner duals: inner shapes mapped by F S F^{-1}, pairing is geometry free
+    template <typename MIP, typename TFA>
+    void CalcDualShape2 (const MIP & mip, TFA & shape) const
+    {
+      typedef typename std::remove_const<typename std::remove_reference<decltype(mip.IP()(0))>::type>::type T;
+      auto & ip = mip.IP();
+      T x = ip(0), y = ip(1), z = ip(2);
+      T lami[6] = { x, y, 1-x-y, x, y, 1-x-y };
+      const POINT3D * verts = ElementTopology::GetVertices(ET_PRISM);
+      int facetnr = ip.FacetNr();
+      int ii = 0;
+
+      auto facet_dyads = [&] (Vec<3,T> tauref1, Vec<3,T> tauref2, auto & nt1, auto & nt2)
+        {
+          Vec<3,T> nvref = Cross(tauref1, tauref2);
+          auto nv = L2Norm(nvref) / L2Norm(Trans(mip.GetJacobianInverse())*nvref) * Trans(mip.GetJacobianInverse())*nvref;
+          nt1 = DyadProd(mip.GetJacobian()*tauref1, nv);
+          nt2 = DyadProd(mip.GetJacobian()*tauref2, nv);
+        };
+
+      for (int i = 0; i < 5; i++)
+        {
+          int p = order_facet[i];
+          if (ip.VB() == BND && i == facetnr)
+            {
+              Mat<3,3,T> nt1, nt2;
+              if (i < 2)
+                {
+                  IVec<4> fav = ET_trait<ET_PRISM>::GetFaceSort (i, vnums);
+                  Vec<3> v0, v1, v2;
+                  for (int d = 0; d < 3; d++)
+                    { v0(d) = verts[fav[0]][d]; v1(d) = verts[fav[1]][d]; v2(d) = verts[fav[2]][d]; }
+                  facet_dyads (v1-v2, v2-v0, nt1, nt2);
+                  DubinerBasis::Eval
+                    (p, lami[fav[1]]-lami[fav[2]], lami[fav[1]]-lami[fav[0]],
+                     SBLambda([&] (size_t nr, T val)
+                              {
+                                shape[ii++] = val*nt1;
+                                shape[ii++] = val*nt2;
+                              }));
+                }
+              else
+                {
+                  // hex face convention: xi = sigma[f0]-sigma[f1], eta = sigma[f0]-sigma[f3]
+                  IVec<4> f = ET_trait<ET_PRISM>::GetFaceSort (i, vnums);
+                  T sig[6];
+                  for (int v = 0; v < 6; v++) sig[v] = lami[v] + (v < 3 ? 1-z : z);
+                  Vec<3> v0, v1, v3;
+                  for (int d = 0; d < 3; d++)
+                    { v0(d) = verts[f[0]][d]; v1(d) = verts[f[1]][d]; v3(d) = verts[f[3]][d]; }
+                  facet_dyads (v1-v0, v3-v0, nt1, nt2);
+                  ArrayMem<T,20> xipol(p+1), etapol(p+1);
+                  LegendrePolynomial::Eval(p, sig[f[0]]-sig[f[1]], xipol);
+                  LegendrePolynomial::Eval(p, sig[f[0]]-sig[f[3]], etapol);
+                  for (int j = 0; j <= p; j++)
+                    for (int k = 0; k <= p; k++)
+                      {
+                        shape[ii++] = etapol[j]*xipol[k]*nt1;
+                        shape[ii++] = etapol[j]*xipol[k]*nt2;
+                      }
+                }
+            }
+          else
+            ii += GetNFacetDofs (ElementTopology::GetFacetType(ET_PRISM, i), p);
+        }
+
+      if (ip.VB() == VOL)
+        {
+          Mat<3,3,T> sz0[3], sz1[3], sx[2], sxz;
+          RefMatrices(x, y, sz0, sz1, sx, sxz);
+          InnerShapes(x, y, z, sz0, sz1, sx, sxz, [&] (T val, const Mat<3,3,T> & sref)
+                      {
+                        shape[ii++] = val * mip.GetJacobian() * sref * mip.GetJacobianInverse();
+                      });
+        }
+    }
+  };
+
+template <> class HCurlDivFE<ET_HEX> : public T_HCurlDivFE<ET_HEX> 
   {
     
   public:
@@ -1553,14 +1961,78 @@ namespace ngfem
       
         }	  
     };
+    // facet duals: sigma_nt moments against Q_p(F)^2 in the face coordinates of T_CalcShape,
+    // inner duals: inner shapes mapped by F S F^{-1}, pairing is geometry free
     template <typename MIP, typename TFA>
     void CalcDualShape2 (const MIP & mip, TFA & shape) const
     {
-      throw Exception ("Hcurldivfe not implementend for element type");
+      typedef typename std::remove_const<typename std::remove_reference<decltype(mip.IP()(0))>::type>::type T;
+      auto & ip = mip.IP();
+      T x = ip(0), y = ip(1), z = ip(2);
+      const POINT3D * verts = ElementTopology::GetVertices(ET_HEX);
+      int facetnr = ip.FacetNr();
+
+      int nfacet = 0;
+      for (int i = 0; i < 6; i++)
+        nfacet += 2*(order_facet[i]+1)*(order_facet[i]+1);
+
+      if (ip.VB() == BND)
+        {
+          T sig[8];
+          for (int v = 0; v < 8; v++)
+            sig[v] = (verts[v][0] ? x : 1-x) + (verts[v][1] ? y : 1-y) + (verts[v][2] ? z : 1-z);
+
+          int ii = 0;
+          for (int i = 0; i < 6; i++)
+            {
+              int p = order_facet[i];
+              if (i == facetnr)
+                {
+                  IVec<4> f = ET_trait<ET_HEX>::GetFaceSort (i, vnums);
+                  Vec<3> v0, v1, v3;
+                  for (int d = 0; d < 3; d++)
+                    { v0(d) = verts[f[0]][d]; v1(d) = verts[f[1]][d]; v3(d) = verts[f[3]][d]; }
+                  Vec<3> t1 = v1-v0, t2 = v3-v0;
+                  Vec<3> nvref = Cross(t1, t2);
+                  Vec<3,T> nvi = Trans(mip.GetJacobianInverse())*nvref;
+                  Vec<3,T> nv = (L2Norm(nvref) / L2Norm(nvi)) * nvi;
+                  Mat<3,3,T> nt1 = DyadProd(Vec<3,T>(mip.GetJacobian()*t1), nv);
+                  Mat<3,3,T> nt2 = DyadProd(Vec<3,T>(mip.GetJacobian()*t2), nv);
+
+                  ArrayMem<T,20> xipol(p+1), etapol(p+1);
+                  LegendrePolynomial::Eval(p, sig[f[0]]-sig[f[1]], xipol);
+                  LegendrePolynomial::Eval(p, sig[f[0]]-sig[f[3]], etapol);
+                  for (int j = 0; j <= p; j++)
+                    for (int k = 0; k <= p; k++)
+                      {
+                        shape[ii++] = etapol[j]*xipol[k]*nt1;
+                        shape[ii++] = etapol[j]*xipol[k]*nt2;
+                      }
+                  return;
+                }
+              ii += 2*(p+1)*(p+1);
+            }
+          return;
+        }
+
+      if (ip.VB() == VOL)
+        {
+          // reference shapes: unit gradients
+          TIP<3,AutoDiffDiff<3,T>> rip(AutoDiffDiff<3,T>(x, 0), AutoDiffDiff<3,T>(y, 1), AutoDiffDiff<3,T>(z, 2), ip.FacetNr(), ip.VB());
+          Mat<3,3,T> jac = mip.GetJacobian(), jacinv = mip.GetJacobianInverse();
+          T_CalcShape (rip, SBLambda([&] (size_t nr, auto val)
+                                     {
+                                       if (nr < nfacet) return;
+                                       Vec<9,T> s = val.Shape();
+                                       Mat<3,3,T> sref;
+                                       for (int k = 0; k < 9; k++) sref(k/3, k%3) = s(k);
+                                       shape[nr] = jac * sref * jacinv;
+                                     }));
+        }
     }
 
   };
-  
+
   ////////////////////// SURFACE ////////////////////////////
     template <int DIM>
   class HCurlDivSurfaceFiniteElement : public FiniteElement

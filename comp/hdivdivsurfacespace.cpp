@@ -69,7 +69,7 @@ namespace ngcomp
     typedef DiffOp<DiffOpHDivDivDual<D>> BASE;
     enum { DIM = 1 };
     enum { DIM_SPACE = D };
-    enum { DIM_ELEMENT = D-1 };
+    enum { DIM_ELEMENT = D };
     enum { DIM_DMAT = D*D };
     enum { DIFFORDER = 0 };
     enum { DIM_STRESS = D*D };
@@ -398,17 +398,6 @@ namespace ngcomp
   
   };
 
-
-  template <int D>
-  class HDivDivSurfaceMassIntegrator 
-    : public T_BDBIntegrator<DiffOpIdHDivDivSurface<D>, DiagDMat<DiffOpIdHDivDivSurface<D>::DIM_DMAT>, FiniteElement>
-  {
-    typedef T_BDBIntegrator<DiffOpIdHDivDivSurface<D>, DiagDMat<DiffOpIdHDivDivSurface<D>::DIM_DMAT>, FiniteElement> BASE;
-  public:
-    using  T_BDBIntegrator<DiffOpIdHDivDivSurface<D>, DiagDMat<DiffOpIdHDivDivSurface<D>::DIM_DMAT>, FiniteElement>::T_BDBIntegrator;
-
-    virtual string Name () const { return "HDivDivSurface-Mass"; }
-  };
 
 
   HDivDivSurfaceSpace::HDivDivSurfaceSpace(shared_ptr<MeshAccess> ama,

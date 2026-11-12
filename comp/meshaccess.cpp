@@ -136,32 +136,19 @@ namespace ngcomp
 
     virtual void VCalcHesse (const SIMD<ngfem::IntegrationPoint> & ip, SIMD<double> * hesse) const override
     {
-      double eps = 1e-4;
-      Mat<4*DIMS,DIMS,SIMD<double>> pnts;
-      for (int i = 0; i < DIMS; i++)
+      if constexpr (DIMS > 0)
         {
+          SIMD<double> xi[DIMS];
           for (int j = 0; j < DIMS; j++)
-	    pnts(2*i,j) = pnts(2*i+1, j) = pnts(2*(i+DIMS), j) = pnts(2*(i+DIMS)+1, j)= ip(j); 
-          pnts(2*i,i) += eps;
-          pnts(2*i+1,i) -= eps;
-	  pnts(2*(i+DIMS),i) += 2*eps;
-	  pnts(2*(i+DIMS)+1,i) -= 2*eps;
+            xi[j] = ip(j);
+          mesh->mesh.MultiElementHesse<DIMS,DIMR> (elnr, 1, xi, DIMS, hesse, DIMR*DIMS*DIMS);
         }
+    }
 
-      Mat<4*DIMS,DIMR,SIMD<double>> x;
-      Mat<4*DIMS,DIMR*DIMS,SIMD<double>> dx;
-
-      mesh->mesh.MultiElementTransformation <DIMS,DIMR>
-        (elnr, 4*DIMS,
-         &pnts(0,0), &pnts(1,0)-&pnts(0,0),
-         &x(0,0), &x(1,0)-&x(0,0),
-         &dx(0,0), &dx(1,0)-&dx(0,0));
-      
-      for (int i = 0; i < DIMR; i++)
-        for (int j = 0; j < DIMS; j++)
-          for (int k = 0; k < DIMS; k++)
-	    hesse[i*DIMS*DIMS + j*DIMS + k] = (8.0*dx(2*j, i*DIMS+k) - 8.0*dx(2*j+1, i*DIMS+k) - dx(2*(j+DIMS), i*DIMS+k) + dx(2*(j+DIMS)+1, i*DIMS+k)) / (12.0*eps);
-      //hesse[i*DIMS*DIMS + j*DIMS + k] = (dx(2*j, i*DIMS+k) - dx(2*j+1, i*DIMS+k) ) / (2*eps);
+    virtual void VCalcHesse (const IntegrationPoint & ip, double * hesse) const override
+    {
+      if constexpr (DIMS > 0)
+        mesh->mesh.MultiElementHesse<DIMS,DIMR> (elnr, 1, &ip(0), DIMS, hesse, DIMR*DIMS*DIMS);
     }
 
     virtual BaseMappedIntegrationRule & operator() (const IntegrationRule & ir, Allocator & lh) const override
@@ -418,6 +405,11 @@ namespace ngcomp
       
       for (int i = 0; i < ir.Size(); i++)
         mir[i].Compute();
+    }
+
+    virtual void VCalcHesse (const IntegrationPoint & ip, double * hesse) const override
+    {
+      ElementTransformation::VCalcHesse (ip, hesse);
     }
 
     virtual void VCalcHesse (const SIMD<ngfem::IntegrationPoint> & ip, SIMD<double> * hesse) const override
@@ -687,6 +679,12 @@ namespace ngcomp
     {
       for (size_t i = 0; i < DIMS*DIMS*DIMR; i++)
         hesse[i] = SIMD<double>(0);
+    }
+
+    virtual void VCalcHesse (const IntegrationPoint & ip, double * hesse) const override
+    {
+      for (size_t i = 0; i < DIMS*DIMS*DIMR; i++)
+        hesse[i] = 0;
     }
 
     virtual bool BelongsToMesh (const void * mesh2) const override 
@@ -1971,102 +1969,32 @@ namespace ngcomp
 
   double MeshAccess :: ElementVolume (int elnr) const
   {
-    static FE_Segm0 segm0;
-    static ScalarFE<ET_TRIG,0> trig0;
-    static ScalarFE<ET_QUAD,0> quad0;
-    static ScalarFE<ET_TET,0> tet0;
-    static FE_Prism0 prism0;
-    static FE_Pyramid0 pyramid0;
-    FE_Hex0 hex0;
-    
-    const FiniteElement * fe = NULL;
-    switch (GetElType (ElementId(VOL, elnr)))
-      {
-      case ET_SEGM: fe = &segm0; break;
-      case ET_TRIG: fe = &trig0; break;
-      case ET_QUAD: fe = &quad0; break;
-      case ET_TET: fe = &tet0; break;
-      case ET_PYRAMID: fe = &pyramid0; break;
-      case ET_PRISM: fe = &prism0; break;
-	// case ET_HEX: fe = &hex0; break;
-      default:
-	{
-	  cerr << "ElementVolume not implemented for el " << GetElType(ElementId(VOL, elnr)) << endl;
-	}
-      }
-  
+    ElementId ei(VOL, elnr);
     LocalHeapMem<10000> lh("MeshAccess - elementvolume");
-
-    ElementTransformation & trans = GetTrafo (ElementId(VOL, elnr), lh);
-    // ConstantCoefficientFunction ccf(1);
-
-    if (GetDimension() == 1)
-      {
-	// SourceIntegrator<1> si (&ccf);
-        static SourceIntegrator<1> si(make_shared<ConstantCoefficientFunction>(1));        
-	FlatVector<> elvec(fe->GetNDof(), lh);
-	si.CalcElementVector (*fe, trans, elvec, lh);
-	return elvec(0);
-      }
-    else if (GetDimension() == 2)
-      {
-	// SourceIntegrator<2> si (&ccf);
-        static SourceIntegrator<2> si(make_shared<ConstantCoefficientFunction>(1));                
-	FlatVector<> elvec(fe->GetNDof(), lh);
-	si.CalcElementVector (*fe, trans, elvec, lh);
-	return elvec(0);
-      }
-    else
-      {
-	// SourceIntegrator<3> si(&ccf);
-        static SourceIntegrator<3> si(make_shared<ConstantCoefficientFunction>(1));                        
-	FlatVector<> elvec(fe->GetNDof(), lh);
-	si.CalcElementVector (*fe, trans, elvec, lh);
-	return elvec(0);
-      }
+    ElementTransformation & trans = GetTrafo (ei, lh);
+    IntegrationRule ir(GetElType(ei), 1);
+    BaseMappedIntegrationRule & mir = trans(ir, lh);
+    double vol = 0;
+    for (size_t i = 0; i < mir.Size(); i++)
+      vol += mir[i].GetWeight();
+    return vol;
   }
 
 
   
   double MeshAccess :: SurfaceElementVolume (int selnr) const
   {
-    static ScalarFE<ET_TRIG,0> trig0;
-    static ScalarFE<ET_QUAD,0> quad0;
     ElementId sei(BND, selnr);
-    const FiniteElement * fe;
-    switch (GetElType (sei))
-      {
-      case ET_TRIG: fe = &trig0; break;
-      case ET_QUAD: fe = &quad0; break;
-      default:
-	{
-	  cerr << "SurfaceElementVolume not implemented for el " << GetElType(sei) << endl;
-	  return 0;
-	}
-      }
-
     LocalHeapMem<10000> lh("MeshAccess - surfaceelementvolume");
-
     ElementTransformation & trans = GetTrafo (sei, lh);
-    // ConstantCoefficientFunction ccf(1);
-
-    if (GetDimension() == 2)
-      {
-	// NeumannIntegrator<2> si( &ccf );
-        static NeumannIntegrator<2> si(make_shared<ConstantCoefficientFunction>(1));
-	FlatVector<> elvec (fe->GetNDof(), lh);
-	si.CalcElementVector (*fe, trans, elvec, lh);
-	return elvec(0);
-      }
-    else
-      {
-	// NeumannIntegrator<3> si( &ccf );
-        static NeumannIntegrator<3> si(make_shared<ConstantCoefficientFunction>(1));        
-	FlatVector<> elvec (fe->GetNDof(), lh);
-	si.CalcElementVector (*fe, trans, elvec, lh);
-	return elvec(0);
-      }
+    IntegrationRule ir(GetElType(sei), 1);
+    BaseMappedIntegrationRule & mir = trans(ir, lh);
+    double vol = 0;
+    for (size_t i = 0; i < mir.Size(); i++)
+      vol += mir[i].GetWeight();
+    return vol;
   }
+
 
   /*
   void MeshAccess :: SetPointSearchStartElement(const int el) const
@@ -2406,17 +2334,15 @@ namespace ngcomp
     if (int(elements_of_class_timestamp[vb]) >= mesh.GetTimeStamp())
       return elements_of_class[vb];
 
-    Array<short> classnr(GetNE(vb));
+    Array<int> classnr(GetNE(vb));
     LocalHeap lh(10000);  // should use ParallelForRange, then we don't need the lh
     IterateElements
       (vb, lh, [&] (auto el, LocalHeap & llh)
        {
-         classnr[el.Nr()] = 
-           SwitchET<ET_SEGM,ET_TRIG,ET_TET>
-           (el.GetType(),
-            [el] (auto et) { return ET_trait<et.ElementType()>::GetClassNr(el.Vertices()); });
+         classnr[el.Nr()] = ElementClassNr (el.GetType(), el.Vertices());
        });
-    
+    CompressClassNrs (classnr);
+
     TableCreator<size_t> creator;
     for ( ; !creator.Done(); creator++)
       for (auto i : Range(classnr))

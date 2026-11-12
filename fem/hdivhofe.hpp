@@ -471,6 +471,7 @@ namespace ngfem
     bool ho_div_free;
     bool only_ho_div;
     bool RT = false;
+    bool biortho = false;  // trig cell, tet cell: Haubold-Beuchler-Schoeberl basis
     // lazily filled D^-1 for full-order elements, owned by the space:
     // a table with one slot per VertexOrderClass
     std::atomic<double*> * dual_inverse = nullptr;
@@ -515,6 +516,8 @@ namespace ngfem
       only_ho_div = only_ho_div && !ho_div_free;
     };  
 
+    void SetBiortho (bool b) { biortho = b; }
+
     void SetOnlyHODiv (bool aonly_ho_div) 
     { 
       only_ho_div = aonly_ho_div; 
@@ -540,6 +543,11 @@ namespace ngfem
                                BareSliceVector<double> coefs) const override;
 
     virtual tuple<int,int,int,int> GetNDofVEFC () const override;
+
+    // facet normal moments + commuting cell moments (grad Q + explicit complement),
+    // quad, prism, hex, pyramid; trig and tet have their own in HDivHighOrderFE_Shape
+    template <typename MIP, typename TFA>
+    void CalcDualShape2 (const MIP & mip, TFA & shape) const;
 
     void SetDualInverse (std::atomic<double*> * table) { dual_inverse = table; }
 

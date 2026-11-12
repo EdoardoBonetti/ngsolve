@@ -348,9 +348,29 @@ namespace ngcomp
   template <int DIMS, int DIMR>
   class MatFreeTrafo : public FE_ElementTransformation<DIMS,DIMR>
   {
+    Vec<DIMR,Mat<DIMS,DIMS>> hesse;
+    bool curved = false;
   public:
     using FE_ElementTransformation<DIMS,DIMR>::FE_ElementTransformation;
     void Set (int nr, int index) { this->elnr = nr; this->elindex = index; }
+    void SetHesse (const Tensor<3> & geocoefs, const Tensor<3> & DDgeo, size_t el, size_t ip)
+    {
+      curved = true;
+      hesse = 0.0;
+      for (size_t n = 0; n < get<0>(DDgeo.Shape()); n++)
+        for (int r = 0; r < DIMR; r++)
+          for (int a = 0; a < DIMS; a++)
+            for (int b = 0; b < DIMS; b++)
+              hesse(r)(a,b) += geocoefs(el,n,r) * DDgeo(n,a*DIMS+b,ip);
+    }
+    bool IsCurvedElement() const override { return curved; }
+    void VCalcHesse (const IntegrationPoint &, double * h) const override
+    {
+      for (int r = 0; r < DIMR; r++)
+        for (int a = 0; a < DIMS; a++)
+          for (int b = 0; b < DIMS; b++)
+            h[(r*DIMS+a)*DIMS+b] = hesse(r)(a,b);
+    }
   };
 
   MatrixFreeBTDTB ::
@@ -969,7 +989,8 @@ namespace ngcomp
                           for (size_t k = 0; k < SW; k++)
                             {
                               size_t ii = i*SW+k;
-                                                           
+                              if (!affine)
+                                eltrafo.SetHesse (geocoefs, DDgeo, ii, j);
                               MappedIntegrationPoint<dims,dimr> mip(dummyip, eltrafo, Vec<dimr>(0), Mat<dimr,dims>(Jacobi(ii, STAR, STAR, (nipJ > 1) ? j : 0)));
                               pointvalsx = 0;
                               for (size_t i : Range(diffopsx))
@@ -1071,7 +1092,8 @@ namespace ngcomp
                   for (size_t j : Range(nip))
                     {
                       HeapReset hr(lh);
-                      
+                      if (!affine)
+                        eltrafo.SetHesse (geocoefs, DDgeo, i, j);
                       MappedIntegrationPoint<dims,dimr> mip(dummyip, eltrafo, Vec<dimr>(0), Mat<dimr,dims>(Jacobi(i, STAR, STAR, (nipJ > 1) ? j : 0)));
                       
                       pointvalsrefx = Trans(Bx(STAR,STAR,j)) * elvecx;
@@ -1145,18 +1167,16 @@ namespace ngcomp
     auto fesy = GetTestSpace();
     auto ma = GetMeshAccess();
 
-    Array<short> classnr(ma->GetNE(VOL));
+    Array<int> classnr(ma->GetNE(VOL));
     ma->IterateElements
       (VOL, lh, [&] (auto el, LocalHeap & llh)
        {
+         if (!fesx->DefinedOn (el) || !fesy->DefinedOn (el)) { classnr[el.Nr()] = -1; return; }
          bool curved = ma->GetElement(el).is_curved;
-         classnr[el.Nr()] = 
-           2 * SwitchET<ET_SEGM, ET_TRIG,ET_TET>
-           (el.GetType(),
-            [el] (auto et) { return ET_trait<et.ElementType()>::GetClassNr(el.Vertices()); })
-           + (curved ? 1 : 0);
+         classnr[el.Nr()] = 2 * ElementClassNr (el.GetType(), el.Vertices()) + (curved ? 1 : 0);
        });
-        
+    CompressClassNrs (classnr);
+
     // reorder each class individually by RCM on its induced dof-sharing
     // subgraph: batches of consecutive elements within a class row share dofs
     // -> compact dof windows, consistent with the space's dof numbering
@@ -1166,11 +1186,8 @@ namespace ngcomp
     TableCreator<size_t> creator;
     for ( ; !creator.Done(); creator++)
       for (size_t i = 0; i < classnr.Size(); i++)
-        {
-          ElementId ei(VOL, i);
-          if (fesx->DefinedOn(ei) && fesy->DefinedOn(ei))
-            creator.Add (classnr[i], i);
-        }
+        if (classnr[i] >= 0)
+          creator.Add (classnr[i], i);
     Table<size_t> table = creator.MoveTable();
 
     Table<int> doftablex = fesx->CreateDofTable(VOL);
@@ -1235,6 +1252,9 @@ namespace ngcomp
 
             bool curved = ma->GetElement(ei).is_curved;
             int geo_order = curved ? ma->GetCurveOrder() : 1;
+            // constant Jacobian: straight simplices only, a straight prism is bilinear
+            auto eltype_geo = felx.ElementType();
+            bool affine = !curved && (eltype_geo == ET_SEGM || eltype_geo == ET_TRIG || eltype_geo == ET_TET);
             
             IntegrationRule ir;
             if (bfi->ElementVB() == VOL)
@@ -1317,11 +1337,13 @@ namespace ngcomp
             */
             auto eltype = felx.ElementType();
             L2HighOrderFE<ET_TET> geofe_tet(geo_order);
+            L2HighOrderFE<ET_PRISM> geofe_prism(geo_order);    // P_p(trig) x P_p(segm)
             L2HighOrderFE<ET_TRIG> geofe_trig(geo_order);
-            ScalarFiniteElement<3> * geofe3 = &geofe_tet;
+            ScalarFiniteElement<3> * geofe3 = (eltype == ET_PRISM)
+              ? static_cast<ScalarFiniteElement<3>*>(&geofe_prism) : &geofe_tet;
             ScalarFiniteElement<2> * geofe2 = &geofe_trig;
-            if (eltype != ET_TET && eltype != ET_TRIG)
-              throw Exception("matrix-free geometry: only trigs and tets supported");
+            if (eltype != ET_TET && eltype != ET_TRIG && eltype != ET_PRISM)
+              throw Exception("matrix-free geometry: only trigs, tets and prisms supported");
             auto geo_ndof = (dimS == 3) ? geofe3->GetNDof() : geofe2->GetNDof();
             auto GeoShape = [&] (const IntegrationPoint & ip, FlatVector<> shape)
             { if (dimS == 3) geofe3->CalcShape(ip, shape); else geofe2->CalcShape(ip, shape); };
@@ -1341,8 +1363,8 @@ namespace ngcomp
                 GeoShape (ir[i], shape);
                 Sgeo.Col(i) = shape;
               }
-            Tensor<3> DDgeo(geo_order > 1 ? geo_ndof : 0, dimS*dimS, ir.Size());
-            if (geo_order > 1)
+            Tensor<3> DDgeo(affine ? 0 : geo_ndof, dimS*dimS, ir.Size());
+            if (!affine)
               for (int i : Range(ir.Size()))
                 {
                   Matrix<> ddshape(geo_ndof, dimS*dimS);
@@ -1402,10 +1424,10 @@ namespace ngcomp
             
             if (linear)
               {
-                // D varies over the element: measure (boundary, curved) or coefficient
-                bool perpoint = eb || curved || !bfi->GetCoefficientFunction()->ElementwiseConstant();
+                // D varies over the element: measure (boundary, non-affine) or coefficient
+                bool perpoint = eb || !affine || !bfi->GetCoefficientFunction()->ElementwiseConstant();
                 Tensor<4> diag(elclass_inds.Size(), dimy, dimx, perpoint ? ir.Size() : 1);
-                Tensor<4> Jacobi(elclass_inds.Size(), dimR, dimS, curved ? ir.Size() : 1);
+                Tensor<4> Jacobi(elclass_inds.Size(), dimR, dimS, affine ? 1 : ir.Size());
                 
                 // for (auto i : Range(elclass_inds))
                 ParallelForRange (Range(elclass_inds), [&] (IntRange r)  {
@@ -1438,7 +1460,7 @@ namespace ngcomp
                               }
                           }
 
-                      for (auto j : Range(curved?ir.Size():1))
+                      for (auto j : Range(affine ? 1 : ir.Size()))
                         Jacobi(i, STAR, STAR, j) = mir[j].GetJacobian();
 
                       {
@@ -1555,6 +1577,7 @@ namespace ngcomp
                 mfmat->facetnr = std::move(facetnr);
                 mfmat->normals_ref = std::move(normals_ref);
                 mfmat->geo_order = geo_order;
+                mfmat->affine = affine;
                 mfmat->geocoefs = std::move(geocoefs);
                 mfmat->Bgeo = std::move(Bgeo);
                 mfmat->Sgeo = std::move(Sgeo);
@@ -1738,16 +1761,15 @@ namespace ngcomp
     static Timer tgroupTi2("assmble-group Ti2");        
     
 
-    Array<short> classnr(ma->GetNE(VOL));
+    Array<int> classnr(ma->GetNE(VOL));
     tclass.Start();
     ma->IterateElements
       (VOL, lh, [&] (auto el, LocalHeap & llh)
        {
-         classnr[el.Nr()] = 
-           SwitchET<ET_SEGM, ET_TRIG,ET_TET>
-           (el.GetType(),
-            [el] (auto et) { return ET_trait<et.ElementType()>::GetClassNr(el.Vertices()); });
+         if (!fesx->DefinedOn (el) || !fesy->DefinedOn (el)) { classnr[el.Nr()] = -1; return; }
+         classnr[el.Nr()] = ElementClassNr (el.GetType(), el.Vertices());
        });
+    CompressClassNrs (classnr);
     tclass.Stop();
         
     // reorder each class individually by RCM on its induced dof-sharing
@@ -1759,11 +1781,8 @@ namespace ngcomp
     TableCreator<size_t> creator;
     for ( ; !creator.Done(); creator++)
       for (size_t i = 0; i < classnr.Size(); i++)
-        {
-          ElementId ei(VOL, i);
-          if (fesx->DefinedOn(ei) && fesy->DefinedOn(ei))
-            creator.Add (classnr[i], i);
-        }
+        if (classnr[i] >= 0)
+          creator.Add (classnr[i], i);
     Table<size_t> table = creator.MoveTable();
 
     Table<int> doftablex = fesx->CreateDofTable(VOL);
@@ -1820,15 +1839,16 @@ namespace ngcomp
             IntegrationRule ir;
             if (bfi->ElementVB() == VOL)
               {
-                const IntegrationRule & volir = bfi->GetIntegrationRule(felx.ElementType(), felx.Order()+fely.Order()+bonus_intorder);
+                // same rule as the standard assembly
+                const IntegrationRule & volir = bfi->GetIntegrationRule(fel, lh);
                 for (auto ip : volir)
                   ir += ip;
               }
             else
               {
                 auto eltype = felx.ElementType();
-                
-                Facet2ElementTrafo transform(eltype, bfi->ElementVB()); 
+
+                Facet2ElementTrafo transform(eltype, bfi->ElementVB());
                 int nfacet = transform.GetNFacets();
                 
                 for (int k = 0; k < nfacet; k++)

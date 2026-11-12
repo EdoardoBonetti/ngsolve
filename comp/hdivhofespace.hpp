@@ -50,6 +50,8 @@ namespace ngcomp
 
     // high order divergence free
     bool ho_div_free; 
+    // trig/tet cells: Haubold-Beuchler-Schoeberl basis
+    bool biortho = false;
     ///
     bool fixed_order;
 
@@ -170,13 +172,13 @@ namespace ngcomp
     }
 
     // L2 space of matching order, containing div of this space
-    shared_ptr<FESpace> CreateDivergenceSpace() const;
+    shared_ptr<FESpace> CreateDivergenceSpace(Flags flags = Flags()) const;
 
     // FacetFESpace for u.n
     shared_ptr<FESpace> CreateMultiplierSpace (Flags flags = Flags()) const override;
 
     // MCS stress space (HCurlDiv) paired with this velocity space
-    shared_ptr<FESpace> CreateStressSpace (Flags flags = Flags(), bool weaksym = false) const;
+    shared_ptr<FESpace> CreateStressSpace (Flags flags = Flags()) const;
 
   };
 

@@ -54,6 +54,27 @@ namespace ngfem
                                  }));
   }
 
+  template <> template<typename Tx, typename TFA>
+  void TangentialFacetVolumeFE<ET_QUAD>::
+  T_CalcShape (Tx hx[DIM], int fanr, TFA & shape) const
+  {
+    if (fanr == -1) throw Exception("vector-facet element evaluated not at BND");
+    Tx x = hx[0], y = hx[1];
+    Tx sigma[4] = { (1-x)+(1-y), x+(1-y), x+y, (1-x)+y };
+
+    int first = first_facet_dof[fanr];
+    int p = facet_order[fanr][0];
+
+    IVec<2> e = GetVertexOrientedEdge(fanr);
+    Tx xi = sigma[e[0]] - sigma[e[1]];
+
+    LegendrePolynomial (p, xi,
+                        SBLambda([&](int nr, auto val)
+                                 {
+                                   shape[first+nr] = uDv (val, xi);
+                                 }));
+  }
+
 
   template<> template<typename Tx, typename TFA>  
   void TangentialFacetVolumeFE<ET_TET> ::
@@ -413,55 +434,66 @@ namespace ngfem
 
   /* **************************** Facet Quad ********************************* */
 
-  template<>
-  void TangentialFacetFacetFE<ET_QUAD>::CalcShape (const IntegrationPoint & ip,
-                                               BareSliceMatrix<> shape) const
+  template<> template <typename Tx, typename TFA>
+  void TangentialFacetFacetFE<ET_QUAD>::T_CalcShape(TIP<DIM,Tx> tip,
+                                                TFA &  shape) const
   {
-    AutoDiff<2> x (ip(0), 0);
-    AutoDiff<2> y (ip(1), 1);
+    // same face basis as the quad faces of prism and hex volume elements
+    auto x = tip.x, y = tip.y;
+    Tx sigma[4] = {(1-x)+(1-y),x+(1-y),x+y,(1-x)+y};
+    IVec<4> f = GetFaceSort (0, vnums);
+    Tx xi  = sigma[f[0]] - sigma[f[1]];
+    Tx eta = sigma[f[0]] - sigma[f[3]];
 
-    // orient: copied from h1
-    AutoDiff<2> sigma[4] = {(1-x)+(1-y),x+(1-y),x+y,(1-x)+y};  
-    // int fmax = 0; 
-    // for (int j = 1; j < 4; j++)
-    //   if (vnums[j] > vnums[fmax]) fmax = j;
-    // int f1 = (fmax+3)%4; 
-    // int f2 = (fmax+1)%4; 
-    // if(vnums[f2] > vnums[f1]) swap(f1,f2);  // fmax > f1 > f2; 
-
-    // AutoDiff<2> xi  = sigma[fmax] - sigma[f1]; 
-    // AutoDiff<2> eta = sigma[fmax] - sigma[f2]; 
-    
-    IVec<4> f = GetFaceSort (0, vnums); 
-    AutoDiff<2> xi  = sigma[f[0]] - sigma[f[1]]; 
-    AutoDiff<2> eta = sigma[f[0]] - sigma[f[3]]; 
+    typedef std::remove_const_t<std::remove_reference_t<decltype(x.Value())>> T;
+    int n = max2(order_inner[0],order_inner[1]);
+    ArrayMem<T,20> polx(n+1), poly(n+1);
+    LegendrePolynomial::Eval (n, xi.Value(), polx);
+    LegendrePolynomial::Eval (n, eta.Value(), poly);
 
     int ii = 0;
-    
-    int n = max2(order_inner[0],order_inner[1]);
-    ArrayMem<double, 20> polx(n+1), poly(n+1);
-
-    LegendrePolynomial (n, xi.Value(), polx);
-    LegendrePolynomial (n, eta.Value(), poly);
-    
     for (int i = 0; i <= order_inner[0]; i++)
       for (int j = 0; j <= order_inner[1]; j++)
-	{
-	  double val = polx[i] * poly[j];
-	  shape(ii,0) = val * xi.DValue(0);
-	  shape(ii,1) = val * xi.DValue(1);
-	  ii++;
-	  shape(ii,0) = val * eta.DValue(0);
-	  shape(ii,1) = val * eta.DValue(1);
-	  ii++;
-	}
+        {
+          Tx val = polx[i] * poly[j];
+          shape[ii++] = uDv(val, xi);
+          shape[ii++] = uDv(val, eta);
+        }
   }
 
   template<> template <typename MIP, typename TFA>
   void TangentialFacetFacetFE<ET_QUAD>::CalcDualShape2 (const MIP & mip,
                                                         TFA & shape) const
   {
-    throw Exception("TangentialFacetFacetFE<ET_QUAD>::CalcDualShape2 not implemented");
+    typedef typename std::remove_const<typename std::remove_reference<decltype(mip.IP()(0))>::type>::type T;
+    auto & ip = mip.IP();
+    T x = ip(0), y = ip(1);
+    T sigma[4] = {(1-x)+(1-y),x+(1-y),x+y,(1-x)+y};
+    Vec<2> pnts[4] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+
+    IVec<4> f = GetFaceSort (0, vnums);
+    T xi  = sigma[f[0]] - sigma[f[1]];
+    T eta = sigma[f[0]] - sigma[f[3]];
+
+    Mat<2,2,T> tauhat;
+    tauhat.Col(0) = pnts[f[1]] - pnts[f[0]];
+    tauhat.Col(1) = pnts[f[3]] - pnts[f[0]];
+    Mat<3,2,T> tau = mip.GetJacobian() * tauhat;
+    tau /= mip.GetMeasure();
+
+    int n = max2(order_inner[0],order_inner[1]);
+    ArrayMem<T,20> polx(n+1), poly(n+1);
+    LegendrePolynomial::Eval (n, xi, polx);
+    LegendrePolynomial::Eval (n, eta, poly);
+
+    int ii = 0;
+    for (int i = 0; i <= order_inner[0]; i++)
+      for (int j = 0; j <= order_inner[1]; j++)
+        {
+          T val = polx[i] * poly[j];
+          shape[ii++] = tau * Vec<2,T>(val, 0);
+          shape[ii++] = tau * Vec<2,T>(0, val);
+        }
   }
 
 
@@ -1015,7 +1047,52 @@ namespace ngfem
   template<typename MIP, typename TFA>  
   void TangentialFacetVolumeFE<ET_PRISM> :: CalcDualShape2 (const MIP & mip, int fnr, TFA & shape) const
   {
-    throw Exception("calcdualshape2 not implemented for ET_PRISM TangentialFacetVolumeFE ");
+    typedef typename std::remove_const<typename std::remove_reference<decltype(mip.IP()(0))>::type>::type T;
+    auto & ip = mip.IP();
+    T x = ip(0), y = ip(1), z = ip(2);
+    T lam[6] = { x, y, 1-x-y, x, y, 1-x-y };
+    T muz[6] = { 1-z, 1-z, 1-z, z, z, z };
+    Vec<3> pnts[6] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 0 }, { 1, 0, 1 }, { 0, 1, 1 }, { 0, 0, 1 } };
+    int ii = first_facet_dof[fnr];
+    int p = facet_order[fnr][0];
+    IVec<4> f = ET_trait<ET_PRISM>::GetFaceSort (fnr, vnums);
+
+    Mat<3,2,T> tauhat;
+    if (fnr < 2)
+      {
+        tauhat.Col(0) = pnts[f[0]] - pnts[f[2]];
+        tauhat.Col(1) = pnts[f[1]] - pnts[f[2]];
+      }
+    else
+      {
+        tauhat.Col(0) = pnts[f[1]] - pnts[f[0]];
+        tauhat.Col(1) = pnts[f[3]] - pnts[f[0]];
+      }
+    Mat<3,2,T> tau = mip.GetJacobian() * tauhat;
+    tau /= mip.GetMeasure();
+
+    if (fnr < 2)
+      DubinerBasis::Eval (p, lam[f[1]], lam[f[0]],
+                          SBLambda([&] (size_t nr, auto val)
+                                   {
+                                     shape[ii++] = tau * Vec<2,T>(val, 0);
+                                     shape[ii++] = tau * Vec<2,T>(0, val);
+                                   }));
+    else
+      {
+        T sigma[6];
+        for (int i = 0; i < 6; i++) sigma[i] = lam[i] + muz[i];
+        ArrayMem<T,20> polx(p+1), poly(p+1);
+        LegendrePolynomial::Eval (p, sigma[f[0]] - sigma[f[1]], polx);
+        LegendrePolynomial::Eval (p, sigma[f[0]] - sigma[f[3]], poly);
+        for (int i = 0; i <= p; i++)
+          for (int j = 0; j <= p; j++)
+            {
+              T val = polx[i] * poly[j];
+              shape[ii++] = tau * Vec<2,T>(val, 0);
+              shape[ii++] = tau * Vec<2,T>(0, val);
+            }
+      }
   }
 
 
@@ -1089,7 +1166,36 @@ namespace ngfem
   template<typename MIP, typename TFA>  
   void TangentialFacetVolumeFE<ET_HEX> :: CalcDualShape2 (const MIP & mip, int fnr, TFA & shape) const
   {
-    throw Exception("calcdualshape2 not implemented for ET_HEX TangentialFacetVolumeFE ");
+    typedef typename std::remove_const<typename std::remove_reference<decltype(mip.IP()(0))>::type>::type T;
+    auto & ip = mip.IP();
+    T x = ip(0), y = ip(1), z = ip(2);
+    T mux[8] = { 1-x, x, x, 1-x, 1-x, x, x, 1-x };
+    T muy[8] = { 1-y, 1-y, y, y, 1-y, 1-y, y, y };
+    T muz[8] = { 1-z, 1-z, 1-z, 1-z, z, z, z, z };
+    Vec<3> pnts[8] = { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+                       { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } };
+    int ii = first_facet_dof[fnr];
+    int p = facet_order[fnr][0];
+    IVec<4> f = ET_trait<ET_HEX>::GetFaceSort (fnr, vnums);
+
+    Mat<3,2,T> tauhat;
+    tauhat.Col(0) = pnts[f[1]] - pnts[f[0]];
+    tauhat.Col(1) = pnts[f[3]] - pnts[f[0]];
+    Mat<3,2,T> tau = mip.GetJacobian() * tauhat;
+    tau /= mip.GetMeasure();
+
+    T sigma[8];
+    for (int i = 0; i < 8; i++) sigma[i] = mux[i] + muy[i] + muz[i];
+    ArrayMem<T,20> polx(p+1), poly(p+1);
+    LegendrePolynomial::Eval (p, sigma[f[0]] - sigma[f[1]], polx);
+    LegendrePolynomial::Eval (p, sigma[f[0]] - sigma[f[3]], poly);
+    for (int i = 0; i <= p; i++)
+      for (int j = 0; j <= p; j++)
+        {
+          T val = polx[i] * poly[j];
+          shape[ii++] = tau * Vec<2,T>(val, 0);
+          shape[ii++] = tau * Vec<2,T>(0, val);
+        }
   }
 
 
