@@ -176,6 +176,73 @@ void ExportSparseMatrix(py::module m)
     .def("CreateTranspose", [] (const SparseMatrix<T> & sp, bool sorted)
     { return sp.CreateTranspose (sorted); }, py::arg("sorted")=true, "Return transposed matrix")
 
+    .def("Extract", [] (const SparseMatrix<T> & self,
+                        py::array_t<int, py::array::c_style | py::array::forcecast> rows,
+                        py::array_t<int, py::array::c_style | py::array::forcecast> cols)
+         -> shared_ptr<SparseMatrix<T>>
+         {
+           static Timer t("SparseMatrix::Extract"); RegionTimer reg(t);
+           if (rows.ndim() != 1 || cols.ndim() != 1)
+             throw py::value_error("Extract: rows and cols must be 1-D integer arrays");
+           auto r = rows.template unchecked<1>();
+           auto c = cols.template unchecked<1>();
+           size_t nr = r.shape(0), nc = c.shape(0);
+           size_t h = self.Height(), w = self.Width();
+           Array<int> rr(nr);
+           for (size_t i = 0; i < nr; i++)
+             {
+               int ri = r(i);
+               if (ri < 0 || size_t(ri) >= h)
+                 throw py::index_error("Extract: row " + ToString(ri) + " out of range (height " + ToString(h) + ")");
+               rr[i] = ri;
+             }
+           // column map: old column -> new column (or -1); a column may be selected once
+           Array<int> colmap(w);
+           colmap = -1;
+           for (size_t j = 0; j < nc; j++)
+             {
+               int cj = c(j);
+               if (cj < 0 || size_t(cj) >= w)
+                 throw py::index_error("Extract: column " + ToString(cj) + " out of range (width " + ToString(w) + ")");
+               if (colmap[cj] != -1)
+                 throw py::value_error("Extract: column " + ToString(cj) + " selected twice");
+               colmap[cj] = j;
+             }
+           Array<int> cnt(nr);
+           ParallelFor (nr, [&] (size_t i)
+             {
+               int k = 0;
+               for (auto col : self.GetRowIndices(rr[i]))
+                 if (colmap[col] >= 0) k++;
+               cnt[i] = k;
+             });
+           auto mat = make_shared<SparseMatrix<T>> (cnt, nc);
+           ParallelFor (nr, [&] (size_t i)
+             {
+               auto oind = self.GetRowIndices(rr[i]);
+               auto ovals = self.GetRowValues(rr[i]);
+               auto nind = mat->GetRowIndices(i);
+               auto nvals = mat->GetRowValues(i);
+               ArrayMem<int,100> pos;                  // positions in the old row, ordered by the new column index
+               for (size_t k = 0; k < oind.Size(); k++)
+                 if (colmap[oind[k]] >= 0) pos.Append(k);
+               QuickSort (pos, [&] (int a, int b) { return colmap[oind[a]] < colmap[oind[b]]; });
+               for (size_t k = 0; k < pos.Size(); k++)
+                 {
+                   nind[k] = colmap[oind[pos[k]]];
+                   nvals[k] = ovals[pos[k]];
+                 }
+             });
+           return mat;
+         }, py::arg("rows"), py::arg("cols"),
+         R"raw_string(
+Return the submatrix A[rows, cols] as a new SparseMatrix (height len(rows), width len(cols)).
+
+rows, cols: 1-D integer arrays (numpy arrays are read directly, without an element-wise conversion);
+row i of the result is row rows[i] of A, column j is column cols[j] of A. Columns must be distinct;
+rows may repeat. Only stored entries are copied (the block's sparsity pattern, stored zeros included).
+)raw_string")
+
     .def("__matmul__", [] (const SparseMatrix<double> & a, const SparseMatrix<double> & b)
          { return MatMult(a,b); }, py::arg("mat"))
     .def("__matmul__", [] (const SparseMatrix<std::complex<double>> & a, const SparseMatrix<std::complex<double>> & b)
