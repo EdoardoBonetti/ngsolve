@@ -975,4 +975,65 @@ namespace ngla
   }
 
   
+
+
+  BlockForwardSubstitution :: BlockForwardSubstitution (Array<size_t> abounds,
+                                                        Array<shared_ptr<BaseMatrix>> ainvs,
+                                                        Array<shared_ptr<BaseMatrix>> alows)
+    : bounds(std::move(abounds)), invs(std::move(ainvs)), lows(std::move(alows))
+  {
+    if (bounds.Size() != invs.Size()+1 || lows.Size() != invs.Size())
+      throw Exception("BlockForwardSubstitution: need K+1 bounds, K inverses and K lowers");
+    for (size_t k = 0; k < invs.Size(); k++)
+      {
+        if (bounds[k+1] < bounds[k])
+          throw Exception("BlockForwardSubstitution: bounds must be non-decreasing");
+        if (!invs[k])
+          throw Exception("BlockForwardSubstitution: inverse " + ToString(k) + " missing");
+        size_t nk = bounds[k+1]-bounds[k];
+        if (size_t(invs[k]->Height()) != nk || size_t(invs[k]->Width()) != nk)
+          throw Exception("BlockForwardSubstitution: inverse " + ToString(k) + " has wrong size");
+        if (lows[k] && (size_t(lows[k]->Height()) != nk || size_t(lows[k]->Width()) != bounds[k]))
+          throw Exception("BlockForwardSubstitution: lower " + ToString(k) + " must be "
+                          + ToString(nk) + " x " + ToString(bounds[k]));
+      }
+  }
+
+  AutoVector BlockForwardSubstitution :: CreateRowVector () const
+  { return make_unique<VVector<double>> (bounds.Last()); }
+
+  AutoVector BlockForwardSubstitution :: CreateColVector () const
+  { return make_unique<VVector<double>> (bounds.Last()); }
+
+  void BlockForwardSubstitution :: Mult (const BaseVector & x, BaseVector & y) const
+  {
+    // non-owning views on the raw data: BaseVector::Range() needs shared ownership (bad_weak_ptr on
+    // stack-allocated vectors)
+    static Timer t("BlockForwardSubstitution::Mult"); RegionTimer reg(t);
+    FlatVector<double> fx = x.FV<double>();
+    FlatVector<double> fy = y.FV<double>();
+    fy = 0.0;
+    for (size_t k = 0; k < invs.Size(); k++)
+      {
+        size_t a = bounds[k], e = bounds[k+1];
+        if (e == a) continue;
+        VVector<double> tmp(e-a);
+        tmp.FV() = fx.Range(a, e);
+        if (lows[k] && a > 0)
+          {
+            VFlatVector<double> yprev(a, fy.Data());
+            lows[k]->MultAdd (-1.0, yprev, tmp);
+          }
+        VFlatVector<double> yk(e-a, fy.Data()+a);
+        invs[k]->Mult (tmp, yk);
+      }
+  }
+
+  void BlockForwardSubstitution :: MultAdd (double s, const BaseVector & x, BaseVector & y) const
+  {
+    VVector<double> tmp(bounds.Last());
+    Mult (x, tmp);
+    y.Add (s, tmp);
+  }
+
 }

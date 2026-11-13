@@ -392,6 +392,35 @@ namespace ngla
 
 
   
+
+  /**
+     Forward block substitution for a block lower-triangular operator.
+     Blocks k = 0 … K-1 cover the index ranges [bounds[k], bounds[k+1]).
+     y = L^{-1} x, computed block by block:
+       y_k = inverses[k] * ( x_k - lowers[k] * y_{0 … k-1} ),
+     lowers[k] is the (height_k × bounds[k]) coupling of block k to all earlier blocks (nullptr: none).
+     The whole loop runs in C++ (one call from Python per application).
+  */
+  class NGS_DLL_HEADER BlockForwardSubstitution : public BaseMatrix
+  {
+    Array<size_t> bounds;
+    Array<shared_ptr<BaseMatrix>> invs, lows;
+  public:
+    BlockForwardSubstitution (Array<size_t> abounds,
+                              Array<shared_ptr<BaseMatrix>> ainvs,
+                              Array<shared_ptr<BaseMatrix>> alows);
+    bool IsComplex() const override { return false; }
+    int VHeight() const override { return bounds.Last(); }
+    int VWidth() const override { return bounds.Last(); }
+    VecFormat RowFormat () const override { return VVectorFormat<double> (bounds.Last()); }
+    VecFormat ColFormat () const override { return VVectorFormat<double> (bounds.Last()); }
+    AutoVector CreateRowVector () const override;
+    AutoVector CreateColVector () const override;
+    void Mult (const BaseVector & x, BaseVector & y) const override;
+    void MultAdd (double s, const BaseVector & x, BaseVector & y) const override;
+    size_t NBlocks() const { return invs.Size(); }
+  };
+
 }
 
 

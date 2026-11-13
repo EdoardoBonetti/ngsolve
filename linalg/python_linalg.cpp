@@ -1773,6 +1773,24 @@ inverse : string
 	}, py::arg("mat") = nullptr, py::arg("pre") = nullptr,
 	py::arg("steps") = 3, py::arg("lam_min") = 1, py::arg("lam_max") = 1);
   
+  py::class_<BlockForwardSubstitution, BaseMatrix, shared_ptr<BlockForwardSubstitution>>
+    (m, "BlockForwardSubstitution",
+     "Forward block substitution y = L^{-1} x for a block lower-triangular L, the loop in C++.\n"
+     "Blocks cover [bounds[k], bounds[k+1]); y_k = inverses[k] * (x_k - lowers[k] * y[0:bounds[k]]);\n"
+     "lowers[k] (height_k x bounds[k]) may be None.")
+    .def(py::init<> ([] (vector<size_t> bounds, vector<shared_ptr<BaseMatrix>> inverses,
+                         vector<shared_ptr<BaseMatrix>> lowers)
+                     {
+                       Array<size_t> b(bounds.size());
+                       for (size_t i = 0; i < bounds.size(); i++) b[i] = bounds[i];
+                       Array<shared_ptr<BaseMatrix>> inv, low;
+                       for (auto & m : inverses) inv += m;
+                       for (auto & m : lowers) low += m;
+                       return make_shared<BlockForwardSubstitution> (std::move(b), std::move(inv), std::move(low));
+                     }), py::arg("bounds"), py::arg("inverses"), py::arg("lowers"))
+    .def_property_readonly("nblocks", &BlockForwardSubstitution::NBlocks)
+    ;
+
   py::class_<BlockMatrix, BaseMatrix, shared_ptr<BlockMatrix>> (m, "BlockMatrix")
     .def(py::init<> ([] (vector<vector<shared_ptr<BaseMatrix>>> mats)
                      {
