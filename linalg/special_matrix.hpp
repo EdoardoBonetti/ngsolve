@@ -421,6 +421,37 @@ namespace ngla
     size_t NBlocks() const { return invs.Size(); }
   };
 
+
+  /**
+     Inverse of a sparse matrix that is block tridiagonal with respect to given groups of dofs.
+     groups[j] lists the dofs of group j (in the order used inside the dense blocks). The matrix may couple
+     group j only with groups j-1, j, j+1 (checked). Block LU without pivoting across blocks (Thomas):
+       U_0 = A_0,  G_j = C_j U_{j-1}^{-1},  U_j = A_j - G_j B_{j-1},
+     A_j = M[g_j, g_j], B_j = M[g_j, g_{j+1}], C_j = M[g_j, g_{j-1}]; each U_j is inverted densely (LAPACK,
+     partial pivoting). Mult: forward z_j = x_j - G_j z_{j-1}, backward y_j = U_j^{-1} (z_j - B_j y_{j+1}).
+     Vectors have the height of the matrix; dofs outside the groups give 0.
+     Typical use: a 1-D chain of elements (one column of a structured mesh) after static condensation.
+  */
+  class NGS_DLL_HEADER BlockTridiagonalInverse : public BaseMatrix
+  {
+    size_t n;
+    Array<Array<int>> groups;
+    Array<Matrix<double>> Uinv, G, B;
+  public:
+    BlockTridiagonalInverse (const BaseMatrix & mat, Array<Array<int>> agroups);   // a SparseMatrix<double>
+    bool IsComplex() const override { return false; }
+    int VHeight() const override { return n; }
+    int VWidth() const override { return n; }
+    VecFormat RowFormat () const override { return VVectorFormat<double> (n); }
+    VecFormat ColFormat () const override { return VVectorFormat<double> (n); }
+    AutoVector CreateRowVector () const override { return make_unique<VVector<double>> (n); }
+    AutoVector CreateColVector () const override { return make_unique<VVector<double>> (n); }
+    void Mult (const BaseVector & x, BaseVector & y) const override;
+    void MultAdd (double s, const BaseVector & x, BaseVector & y) const override;
+    size_t NGroups() const { return groups.Size(); }
+    size_t NStored() const;
+  };
+
 }
 
 

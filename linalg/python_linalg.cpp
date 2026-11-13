@@ -1773,6 +1773,26 @@ inverse : string
 	}, py::arg("mat") = nullptr, py::arg("pre") = nullptr,
 	py::arg("steps") = 3, py::arg("lam_min") = 1, py::arg("lam_max") = 1);
   
+  py::class_<BlockTridiagonalInverse, BaseMatrix, shared_ptr<BlockTridiagonalInverse>>
+    (m, "BlockTridiagonalInverse",
+     "Inverse of a SparseMatrix that is block tridiagonal over the given ordered groups of dofs (block LU, dense\n"
+     "LAPACK-inverted diagonal blocks). groups: list of 1-D int arrays; group j may couple only to j-1, j, j+1.")
+    .def(py::init<> ([] (shared_ptr<SparseMatrix<double>> mat,
+                         vector<py::array_t<int, py::array::c_style | py::array::forcecast>> groups)
+                     {
+                       Array<Array<int>> g(groups.size());
+                       for (size_t j = 0; j < groups.size(); j++)
+                         {
+                           auto a = groups[j].template unchecked<1>();
+                           g[j].SetSize(a.shape(0));
+                           for (size_t i = 0; i < size_t(a.shape(0)); i++) g[j][i] = a(i);
+                         }
+                       return make_shared<BlockTridiagonalInverse> (*mat, std::move(g));
+                     }), py::arg("mat"), py::arg("groups"))
+    .def_property_readonly("ngroups", &BlockTridiagonalInverse::NGroups)
+    .def_property_readonly("nstored", &BlockTridiagonalInverse::NStored, "doubles stored (U^-1, G, B blocks)")
+    ;
+
   py::class_<BlockForwardSubstitution, BaseMatrix, shared_ptr<BlockForwardSubstitution>>
     (m, "BlockForwardSubstitution",
      "Forward block substitution y = L^{-1} x for a block lower-triangular L, the loop in C++.\n"
