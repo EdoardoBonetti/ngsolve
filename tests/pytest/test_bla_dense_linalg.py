@@ -162,6 +162,35 @@ def test_solve(n, cplx):
         Matrix(s).Solve(Vector(b))
 
 
+def svd_data():
+    """two rank-deficient 0/±1 matrices (from discrete incidence-like operators on a tetrahedral mesh), stored as
+    triplets in bla_svd_rank_deficient.npz; their ranks are known from the structure"""
+    import os
+    d = np.load(os.path.join(os.path.dirname(__file__), "bla_svd_rank_deficient.npz"))
+    for name in d["names"]:
+        a = np.zeros(tuple(d[name + "_shape"]))
+        a[d[name + "_rows"], d[name + "_cols"]] = d[name + "_vals"]
+        yield str(name), a, int(d[name + "_rank"])
+
+
+@pytest.mark.parametrize("case", ["J-real", "C-real", "C-complex"])
+def test_svd_rank_deficient(case):
+    """Apple Accelerate's legacy dgesdd returned negative and NaN singular values (with info = 0) on J and C;
+    SVD must give finite, non-negative, sorted values, the structural rank, and orthonormal factors that
+    reproduce the matrix (J: 4365 x 4235, about 20 s)"""
+    name, kind = case.split("-")
+    a, rank = next((a, r) for n, a, r in svd_data() if n == name)
+    if kind == "complex":
+        a = a * (1 + 1j) / np.sqrt(2)
+    U, s, Vh = Matrix(a).SVD()
+    U, s, Vh = np_(U), np_(s), np_(Vh)
+    assert np.isfinite(s).all() and (s >= 0).all() and (np.diff(s) <= 0).all()
+    assert (s > 1e-10 * s[0]).sum() == rank
+    assert rel((U * s) @ Vh, a) < 1e-12
+    assert rel(U.conj().T @ U, np.eye(U.shape[1])) < 1e-12
+    assert rel(Vh @ Vh.conj().T, np.eye(Vh.shape[0])) < 1e-12
+
+
 def test_bla_types():
     """the results are bla objects (zero-copy numpy views stay available)"""
     a = rnd(5, 4, False, 11)
