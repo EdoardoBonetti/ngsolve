@@ -165,5 +165,20 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   | Eigh 200 × 200 | 2.59 ms | 2.63 ms | lam to 3.6e-15 |
   | Solve 200 × 200 | 0.165 ms | 0.182 ms | x to 1.2e-14 |
 
+- **Fix: `SVD` on Apple Accelerate gave negative/NaN singular values** (2026-11-15, KG `ngs-bug-bla-svd`): branch
+  `fix-bla-svd-accelerate` (415deb5e8, on `feature-bla-dense-linalg` f6e645036), **not yet merged here**. Accelerate
+  has a legacy LAPACK (3.2.1, `dgesdd_` …), which NGSolve links, and a current one (macOS ≥ 13.3,
+  `dgesdd$NEWLAPACK` …), which numpy uses. The legacy `dgesdd` returns negative and NaN singular values with
+  info = 0 on two rank-deficient 0/±1 matrices (4365 × 4235 rank 3296: 6 negative, min −1.84; 1125 × 4365 rank 1069:
+  1 NaN, 30 negative), and the legacy `zgesdd` reports non-convergence (info = 1) on the second one; the current
+  `dgesdd`, legacy `dgesvd` and legacy `dgesdd` without vectors are right. `DenseSVD` now calls `?gesdd$NEWLAPACK`
+  when Accelerate has it (`dlsym` at run time; link line and deployment target unchanged) and, for any LAPACK,
+  recomputes with `?gesvd` when `?gesdd` reports info > 0 or returns negative, non-finite or unsorted values.
+  Test `test_bla_dense_linalg.py::test_svd_rank_deficient` (both matrices, real and complex; 31 KB triplet file
+  `bla_svd_rank_deficient.npz`): 3 fail before, all 64 of the file pass after (32 s), and also with the
+  new-LAPACK lookup disabled (fallback only, 106 s). Built in `../install-bla-svd`. Upstream relevance: every macOS
+  build of NGSolve that links Accelerate has the legacy `?gesdd` (whether the PyPI wheels do: not checked); upstream master has no
+  `DenseSVD`, but the same applies to any of its legacy-LAPACK calls.
+
 ## Found, not fixed yet (local fix to do)
 (none)
