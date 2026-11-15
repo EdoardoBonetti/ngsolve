@@ -521,6 +521,8 @@ public:
     bool elementwise_constant;
 
     int trial_difforder, test_difforder;
+    // integration order from the coupled trial/test proxy pairs, includes bonus_intorder
+    NGS_DLL_HEADER int IntOrder (const FiniteElement & fel_trial, const FiniteElement & fel_test) const;
     bool is_symmetric;
     bool has_interpolate; // is there an interpolate in the expression tree ? 
     shared_ptr<BilinearFormIntegrator> linearization;
@@ -873,6 +875,8 @@ public:
     Array<int> trial_cum;     // cumulated dimension of proxies
     Matrix<bool> nonzeros;    // do components interact ? 
     Matrix<bool> nonzeros_proxies; // do proxies interact ?
+    Matrix<bool> hess_nonzeros;         // as nonzeros, exact where ddcf is available
+    Matrix<bool> hess_nonzeros_proxies;
     Array<shared_ptr<CoefficientFunction>> dcf, ddcf;
 
     void EnergyGradient (int i, const SIMD_BaseMappedIntegrationRule & mir, ProxyUserData & ud,

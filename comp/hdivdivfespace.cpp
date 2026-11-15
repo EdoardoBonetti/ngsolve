@@ -338,6 +338,9 @@ namespace ngcomp
 
     static Array<int> GetDimensions() { return Array<int> (); }
 
+    static int IntOrder (const FiniteElement & fel)
+    { return static_cast<const BaseHDivDivFiniteElement&> (fel).NNOrder(); }
+
     template <typename FEL,typename SIP,typename MAT>
     static void GenerateMatrix(const FEL & bfel,const SIP & sip,
                                MAT && mat,LocalHeap & lh)

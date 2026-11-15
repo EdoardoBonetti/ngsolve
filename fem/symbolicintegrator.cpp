@@ -1438,6 +1438,24 @@ namespace ngfem
   }
 
 
+  int SymbolicBilinearFormIntegrator ::
+  IntOrder (const FiniteElement & fel_trial, const FiniteElement & fel_test) const
+  {
+    // max over coupled pairs, a test proxy without partner counts with the trial element order
+    int order = -99;
+    for (int l : Range(test_proxies))
+      {
+        int partner = -99;
+        for (int k : Range(trial_proxies))
+          if (nonzeros_proxies(l,k) || nonzeros_deriv_proxies(l,k))
+            partner = max2(partner, trial_proxies[k]->Evaluator()->IntOrder(fel_trial));
+        if (partner == -99) partner = fel_trial.Order();
+        order = max2(order, partner + test_proxies[l]->Evaluator()->IntOrder(fel_test));
+      }
+    if (order == -99) order = fel_trial.Order()+fel_test.Order();
+    return order+bonus_intorder;
+  }
+
   const IntegrationRule& SymbolicBilinearFormIntegrator ::
   GetIntegrationRule (const FiniteElement & fel, LocalHeap & /* lh */) const
   {
@@ -1446,20 +1464,7 @@ namespace ngfem
     const FiniteElement & fel_trial = mixedfe ? mixedfe->FETrial() : fel;
     const FiniteElement & fel_test = mixedfe ? mixedfe->FETest() : fel;
 
-    /*
-    int trial_difforder = 99, test_difforder = 99;
-    for (auto proxy : trial_proxies)
-      trial_difforder = min2(trial_difforder, proxy->Evaluator()->DiffOrder());
-    for (auto proxy : test_proxies)
-      test_difforder = min2(test_difforder, proxy->Evaluator()->DiffOrder());
-    if (trial_proxies.Size() == 0) trial_difforder = 0;
-    */
-    
-    int intorder = fel_trial.Order()+fel_test.Order()+bonus_intorder;
-    auto et = fel.ElementType();
-    if (et == ET_TRIG || et == ET_TET)
-      intorder -= test_difforder+trial_difforder;
-    return SelectIntegrationRule (et, intorder);
+    return SelectIntegrationRule (fel.ElementType(), IntOrder(fel_trial, fel_test));
   }
 
   const SIMD_IntegrationRule& SymbolicBilinearFormIntegrator ::
@@ -1472,20 +1477,7 @@ namespace ngfem
     const FiniteElement & fel_trial = is_mixed ? mixedfe->FETrial() : fel;
     const FiniteElement & fel_test = is_mixed ? mixedfe->FETest() : fel;
 
-    /*
-    int trial_difforder = 99, test_difforder = 99;
-    for (auto proxy : trial_proxies)
-      trial_difforder = min2(trial_difforder, proxy->Evaluator()->DiffOrder());
-    for (auto proxy : test_proxies)
-      test_difforder = min2(test_difforder, proxy->Evaluator()->DiffOrder());
-    if (trial_proxies.Size() == 0) trial_difforder = 0;
-    */
-    
-    int intorder = fel_trial.Order()+fel_test.Order()+bonus_intorder;
-    auto et = fel.ElementType();
-    if (et == ET_TRIG || et == ET_TET)
-      intorder -= test_difforder+trial_difforder;
-    return SIMD_SelectIntegrationRule (et, intorder);
+    return SIMD_SelectIntegrationRule (fel.ElementType(), IntOrder(fel_trial, fel_test));
   }
 
 
@@ -2398,7 +2390,7 @@ namespace ngfem
             {
               HeapReset hr(lh);
 
-              auto & ir_vol = AllFacetsSIMDRule (*this, transform, fel_trial.Order()+fel_test.Order()+bonus_intorder, lh);
+              auto & ir_vol = AllFacetsSIMDRule (*this, transform, IntOrder(fel_trial, fel_test), lh);
 
               {
                   auto & mir = trafo(ir_vol, lh);
@@ -2485,7 +2477,7 @@ namespace ngfem
           // tir.Start();
           HeapReset hr(lh);
           ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
-          const IntegrationRule& ir_facet = GetIntegrationRule(etfacet, fel_trial.Order()+fel_test.Order()+bonus_intorder);
+          const IntegrationRule& ir_facet = GetIntegrationRule(etfacet, IntOrder(fel_trial, fel_test));
           IntegrationRule & ir_facet_vol = transform(k, ir_facet, lh);
           
           BaseMappedIntegrationRule & mir = trafo(ir_facet_vol, lh);
@@ -3037,7 +3029,7 @@ namespace ngfem
       try
         {
           HeapReset hr(lh);
-          auto & ir_vol = AllFacetsSIMDRule (*this, transform, fel_trial.Order()+fel_test.Order()+bonus_intorder, lh);
+          auto & ir_vol = AllFacetsSIMDRule (*this, transform, IntOrder(fel_trial, fel_test), lh);
           auto & mir = trafo(ir_vol, lh);
           ProxyUserData ud(trial_proxies.Size(), gridfunction_cfs.Size(), lh);
           const_cast<ElementTransformation&>(trafo).userdata = &ud;
@@ -3113,7 +3105,7 @@ namespace ngfem
           HeapReset hr(lh);
           ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
         
-          const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, fel_trial.Order()+fel_test.Order()+bonus_intorder);
+          const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, IntOrder(fel_trial, fel_test));
           IntegrationRule & ir_facet_vol = transform(k, ir_facet, lh);
           BaseMappedIntegrationRule & mir = trafo(ir_facet_vol, lh);
           //  mir.ComputeNormalsAndMeasure(eltype, k);
@@ -3526,7 +3518,7 @@ namespace ngfem
         {
           {
               HeapReset hr(lh);
-              auto & ir_vol = AllFacetsSIMDRule (*this, transform, fel_trial.Order()+fel_test.Order()+bonus_intorder, lh);
+              auto & ir_vol = AllFacetsSIMDRule (*this, transform, IntOrder(fel_trial, fel_test), lh);
               auto & mir = trafo(ir_vol, lh);
               // mir.ComputeNormalsAndMeasure (eltype, k);
               // NgProfiler::StopThreadTimer(tir, tid);
@@ -3597,7 +3589,7 @@ namespace ngfem
       {
         HeapReset hr(lh);
         ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
-        const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, fel_trial.Order()+fel_test.Order()+bonus_intorder);
+        const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, IntOrder(fel_trial, fel_test));
         IntegrationRule & ir_facet_vol = transform(k, ir_facet, lh);
         BaseMappedIntegrationRule & mir = trafo(ir_facet_vol, lh);
         // mir.ComputeNormalsAndMeasure (eltype, k);
@@ -3815,7 +3807,7 @@ namespace ngfem
               // NgProfiler::StartThreadTimer(tir, tid);                              
               ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
               const SIMD_IntegrationRule & ir_facet =
-                GetSIMDIntegrationRule(etfacet,fel_trial.Order()+fel_test.Order()+bonus_intorder);
+                GetSIMDIntegrationRule(etfacet,IntOrder(fel_trial, fel_test));
               auto & ir_facet_vol = transform(k, ir_facet, lh);
               auto & mir = trafo(ir_facet_vol, lh);
               // mir.ComputeNormalsAndMeasure (eltype, k);
@@ -3879,7 +3871,7 @@ namespace ngfem
       {
         HeapReset hr(lh);
         ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
-        const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, fel_trial.Order()+fel_test.Order()+bonus_intorder);
+        const IntegrationRule & ir_facet = GetIntegrationRule(etfacet, IntOrder(fel_trial, fel_test));
         IntegrationRule & ir_facet_vol = transform(k, ir_facet, lh);
         BaseMappedIntegrationRule & mir = trafo(ir_facet_vol, lh);
         // mir.ComputeNormalsAndMeasure (eltype, k);
@@ -5545,9 +5537,38 @@ namespace ngfem
             cout << IM(5) << "dcf_dtest has thrown exception " << e.What() << endl;
           }
       }
-    
+
+    // nonzeros cannot separate mixed from pure second derivatives, the symbolic Hessian can
+    hess_nonzeros = nonzeros;
+    hess_nonzeros_proxies = nonzeros_proxies;
+    int np = trial_proxies.Size();
+    for (int i = 0; i < np; i++)
+      for (int j = 0; j <= i; j++)
+        if (auto dd = ddcf[i*np+j])
+          {
+            int ni = trial_proxies[i]->Dimension(), nj = trial_proxies[j]->Dimension();
+            ProxyUserData udd;
+            udd.fel = &dummyfe;
+            NonZeroPatternDAG nzdd(*dd);
+            Vector<AutoDiffDiff<1,NonZero>> nzddvec(ni*nj);
+            nzdd.Evaluate (udd, nzddvec);
+            bool any = false;
+            for (int k2 = 0; k2 < ni; k2++)
+              for (int l2 = 0; l2 < nj; l2++)
+                {
+                  bool nz = nzddvec(k2*nj+l2).Value();
+                  any |= nz;
+                  hess_nonzeros(trial_cum[i]+k2, trial_cum[j]+l2) = nz;
+                  if (i != j)
+                    hess_nonzeros(trial_cum[j]+l2, trial_cum[i]+k2) = nz;
+                }
+            hess_nonzeros_proxies(i,j) = any;
+            hess_nonzeros_proxies(j,i) = any;
+          }
+
     cout << IM(6) << "nonzero: " << cnt << "/" << sqr(nonzeros.Height()) << endl;
     cout << IM(6) << "nonzero-proxies: " << endl << nonzeros_proxies << endl;
+    cout << IM(6) << "hessian nonzero-proxies: " << endl << hess_nonzeros_proxies << endl;
   }
 
 
@@ -5592,8 +5613,8 @@ namespace ngfem
                      FlatMatrix<double> elmat,
                      LocalHeap & lh) const
   {
-    FlatVector<double> elveclin(elmat.Height(), lh);
-    elveclin = 0.0;
+    // empty vector: linearization at zero, without evaluating the proxies
+    FlatVector<double> elveclin(0, lh);
     CalcLinearizedElementMatrix (fel, trafo, elveclin, elmat, lh);
   }
   
@@ -5605,6 +5626,17 @@ namespace ngfem
                                                  FlatMatrix<double> elmat,
                                                  LocalHeap & lh) const
   {
+    if (elveclin.Size() == 0 && elmat.Height() != 0)
+      for (auto proxy : trial_proxies)
+        if (proxy->Evaluator()->IsNonlinear())
+          {
+            // nonlinear operators need the point itself
+            FlatVector<double> zero(elmat.Height(), lh);
+            zero = 0.0;
+            CalcLinearizedElementMatrix (fel, trafo, zero, elmat, lh);
+            return;
+          }
+
     auto save_userdata = trafo.PushUserData();
     
     RegionTimer reg(timer);
@@ -5624,20 +5656,13 @@ namespace ngfem
               {
                 auto eltype = trafo.GetElementType();
         
-                Facet2ElementTrafo transform(eltype, element_vb); 
-                int nfacet = transform.GetNFacets();
-                
-                for (int k = 0; k < nfacet; k++)
-                  {
-                    HeapReset hr(lh);
-                    ngfem::ELEMENT_TYPE etfacet = transform.FacetType (k);
-                    
-                    auto & ir_facet = GetSIMDIntegrationRule(etfacet, 2*fel.Order()+bonus_intorder);
-                    auto & ir_facet_vol = transform(k, ir_facet, lh);
-                    auto & mir = trafo(ir_facet_vol, lh);
-                    // mir.ComputeNormalsAndMeasure (eltype, k);
-                    AddLinearizedElementMatrix (fel, trafo, mir, elveclin, elmat, lh);            
-                  }
+                Facet2ElementTrafo transform(eltype, element_vb);
+
+                // all facets in one rule
+                HeapReset hr(lh);
+                auto & ir_vol = AllFacetsSIMDRule (*this, transform, 2*fel.Order()+bonus_intorder, lh);
+                auto & mir = trafo(ir_vol, lh);
+                AddLinearizedElementMatrix (fel, trafo, mir, elveclin, elmat, lh);
               }
           }
 
@@ -5667,7 +5692,10 @@ namespace ngfem
         for (ProxyFunction * proxy : trial_proxies)
           {
             ud.AssignMemory (proxy, ir.Size(), proxy->Dimension(), lh);
-            proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetMemory(proxy), lh);        
+            if (elveclin.Size())
+              proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetMemory(proxy), lh);
+            else
+              ud.GetMemory(proxy) = 0.0;
           }
         
         elmat = 0;
@@ -5701,7 +5729,10 @@ namespace ngfem
             for (ProxyFunction * proxy : trial_proxies)
               {
                 ud.AssignMemory (proxy, ir_facet.GetNIP(), proxy->Dimension(), lh);
-                proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetMemory(proxy), lh);
+                if (elveclin.Size())
+                  proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetMemory(proxy), lh);
+                else
+                  ud.GetMemory(proxy) = 0.0;
               }
 
             AddLinearizedElementMatrix (fel, ud, mir, elveclin, elmat, lh);            
@@ -5810,7 +5841,10 @@ namespace ngfem
               FlatMatrix<double,ColMajor> bdbmat1(bs*proxy2->Dimension(), elmat.Width(), lh);
               FlatMatrix<double,ColMajor> bbmat2(bs*proxy2->Dimension(), elmat.Height(), lh);
 
-              proxy1->Evaluator()->CalcLinearizedMatrix(fel, mir.Range(i,i+bs,lh), elveclin, bbmat1, lh);
+              if (elveclin.Size())
+                proxy1->Evaluator()->CalcLinearizedMatrix(fel, mir.Range(i,i+bs,lh), elveclin, bbmat1, lh);
+              else
+                proxy1->Evaluator()->CalcMatrix(fel, mir.Range(i,i+bs,lh), bbmat1, lh);
               
               for (size_t j = 0; j < bs; j++)
                 {
@@ -5829,7 +5863,10 @@ namespace ngfem
                 part_elmat += Trans(bbmat1).Rows(r1) * bdbmat1.Cols(r1);
               else
                 {
-                  proxy2->Evaluator()->CalcLinearizedMatrix(fel, mir.Range(i,i+bs,lh), elveclin, bbmat2, lh);
+                  if (elveclin.Size())
+                    proxy2->Evaluator()->CalcLinearizedMatrix(fel, mir.Range(i,i+bs,lh), elveclin, bbmat2, lh);
+                  else
+                    proxy2->Evaluator()->CalcMatrix(fel, mir.Range(i,i+bs,lh), bbmat2, lh);
                   part_elmat += Trans(bbmat2).Rows(r2) * bdbmat1.Cols(r1);                  
                 }
 
@@ -5876,7 +5913,10 @@ namespace ngfem
     for (ProxyFunction * proxy : trial_proxies)
       {
         ud.AssignMemory (proxy, mir.IR().GetNIP(), proxy->Dimension(), lh);
-        proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetAMemory(proxy));
+        if (elveclin.Size())
+          proxy->Evaluator()->Apply(fel, mir, elveclin, ud.GetAMemory(proxy));
+        else
+          ud.GetAMemory(proxy) = SIMD<double>(0.0);
       }
 
 
@@ -5912,7 +5952,7 @@ namespace ngfem
               for (int l1 : Range(trial_proxies))
                 {
                   HeapReset hr(lh);
-                  if (!nonzeros_proxies(k1,l1)) continue;
+                  if (!hess_nonzeros_proxies(k1,l1)) continue;
                   if (k1 < l1) continue;
                   auto proxy1 = trial_proxies[k1];
                   auto proxy2 = trial_proxies[l1];
@@ -6008,14 +6048,25 @@ namespace ngfem
                   */
                   {
                     RegionTimer reg(tbmat);
-                    proxy1->Evaluator()->CalcLinearizedMatrix(fel, mir, elveclin, bmat1);
+                    if (elveclin.Size())
+                      proxy1->Evaluator()->CalcLinearizedMatrix(fel, mir, elveclin, bmat1);
+                    else
+                      proxy1->Evaluator()->CalcMatrix(fel, mir, bmat1);
                   }
 
-                  hdbmat1.Rows(r1) = 0.0; 
+                  // symbolic derivatives are exactly zero outside their pattern
+                  bool use_pattern = ddcf[k1*trial_proxies.Size()+l1] || dcf[k1];
+                  FlatArray<bool> used_d(dim_proxy1*dim_proxy2, lh);
+                  for (size_t k = 0; k < dim_proxy1; k++)
+                    for (size_t j = 0; j < dim_proxy2; j++)
+                      used_d[k*dim_proxy2+j] = !use_pattern || hess_nonzeros(trial_cum[k1]+k, trial_cum[l1]+j);
+
+                  hdbmat1.Rows(r1) = 0.0;
                   for (auto i : r1)
                     for (size_t j = 0; j < dim_proxy2; j++)
                       for (size_t k = 0; k < dim_proxy1; k++)
                         {
+                          if (!used_d[k*dim_proxy2+j]) continue;
                           auto res = dbmat1.Row(i*dim_proxy2+j);
                           auto a = bmat1.Row(i*dim_proxy1+k);
                           auto b = proxyvalues2.Row(k*dim_proxy2+j);
@@ -6026,15 +6077,35 @@ namespace ngfem
                     RegionTimer reg(tmult);
                     if (k1 == l1)
                       {
-                        AddABt (hbmat1.Rows(r1), hdbmat1.Rows(r1), elmat.Rows(r1).Cols(r1));
+                        // Hessian block is symmetric: lower triangle, then mirror
+                        size_t n = r1.Size();
+                        FlatMatrix<double> part(n, n, lh);
+                        part = 0.0;
+                        AddABtSym (hbmat1.Rows(r1), hdbmat1.Rows(r1), part);
+                        auto block = elmat.Rows(r1).Cols(r1);
+                        for (size_t i = 0; i < n; i++)
+                          {
+                            block(i,i) += part(i,i);
+                            for (size_t j = 0; j < i; j++)
+                              {
+                                block(i,j) += part(i,j);
+                                block(j,i) += part(i,j);
+                              }
+                          }
                       }
                     else
                       {
-                        proxy2->Evaluator()->CalcLinearizedMatrix(fel, mir, elveclin, bmat2);
-                        AddABt (hbmat2.Rows(r2), hdbmat1.Rows(r1), elmat.Rows(r2).Cols(r1));
-                        AddABt (hdbmat1.Rows(r1), hbmat2.Rows(r2), elmat.Rows(r1).Cols(r2));
+                        if (elveclin.Size())
+                          proxy2->Evaluator()->CalcLinearizedMatrix(fel, mir, elveclin, bmat2);
+                        else
+                          proxy2->Evaluator()->CalcMatrix(fel, mir, bmat2);
+                        // via temporary: both evaluators may act on the same dofs
+                        FlatMatrix<double> part(r2.Size(), r1.Size(), lh);
+                        part = 0.0;
+                        AddABt (hbmat2.Rows(r2), hdbmat1.Rows(r1), part);
+                        elmat.Rows(r2).Cols(r1) += part;
+                        elmat.Rows(r1).Cols(r2) += Trans(part);
                       }
-                    // elmat.Rows(r1).Cols(r2) = Trans(part_elmat); // buggy if both evaluators act on same element
                   }
                 }
 
