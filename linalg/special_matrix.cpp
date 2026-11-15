@@ -7,6 +7,7 @@
 
 #include <special_matrix.hpp>
 #include "sparsematrix.hpp"
+#include <ng_lapack.hpp>
 #include "devicevector.hpp"
 
 namespace ngla
@@ -975,4 +976,175 @@ namespace ngla
   }
 
   
+
+
+  BlockForwardSubstitution :: BlockForwardSubstitution (Array<size_t> abounds,
+                                                        Array<shared_ptr<BaseMatrix>> ainvs,
+                                                        Array<shared_ptr<BaseMatrix>> alows)
+    : bounds(std::move(abounds)), invs(std::move(ainvs)), lows(std::move(alows))
+  {
+    if (bounds.Size() != invs.Size()+1 || lows.Size() != invs.Size())
+      throw Exception("BlockForwardSubstitution: need K+1 bounds, K inverses and K lowers");
+    for (size_t k = 0; k < invs.Size(); k++)
+      {
+        if (bounds[k+1] < bounds[k])
+          throw Exception("BlockForwardSubstitution: bounds must be non-decreasing");
+        if (!invs[k])
+          throw Exception("BlockForwardSubstitution: inverse " + ToString(k) + " missing");
+        size_t nk = bounds[k+1]-bounds[k];
+        if (size_t(invs[k]->Height()) != nk || size_t(invs[k]->Width()) != nk)
+          throw Exception("BlockForwardSubstitution: inverse " + ToString(k) + " has wrong size");
+        if (lows[k] && (size_t(lows[k]->Height()) != nk || size_t(lows[k]->Width()) != bounds[k]))
+          throw Exception("BlockForwardSubstitution: lower " + ToString(k) + " must be "
+                          + ToString(nk) + " x " + ToString(bounds[k]));
+      }
+  }
+
+  AutoVector BlockForwardSubstitution :: CreateRowVector () const
+  { return make_unique<VVector<double>> (bounds.Last()); }
+
+  AutoVector BlockForwardSubstitution :: CreateColVector () const
+  { return make_unique<VVector<double>> (bounds.Last()); }
+
+  void BlockForwardSubstitution :: Mult (const BaseVector & x, BaseVector & y) const
+  {
+    // non-owning views on the raw data: BaseVector::Range() needs shared ownership (bad_weak_ptr on
+    // stack-allocated vectors)
+    static Timer t("BlockForwardSubstitution::Mult"); RegionTimer reg(t);
+    FlatVector<double> fx = x.FV<double>();
+    FlatVector<double> fy = y.FV<double>();
+    fy = 0.0;
+    for (size_t k = 0; k < invs.Size(); k++)
+      {
+        size_t a = bounds[k], e = bounds[k+1];
+        if (e == a) continue;
+        VVector<double> tmp(e-a);
+        tmp.FV() = fx.Range(a, e);
+        if (lows[k] && a > 0)
+          {
+            VFlatVector<double> yprev(a, fy.Data());
+            lows[k]->MultAdd (-1.0, yprev, tmp);
+          }
+        VFlatVector<double> yk(e-a, fy.Data()+a);
+        invs[k]->Mult (tmp, yk);
+      }
+  }
+
+  void BlockForwardSubstitution :: MultAdd (double s, const BaseVector & x, BaseVector & y) const
+  {
+    VVector<double> tmp(bounds.Last());
+    Mult (x, tmp);
+    y.Add (s, tmp);
+  }
+
+
+
+  BlockTridiagonalInverse :: BlockTridiagonalInverse (const BaseMatrix & amat, Array<Array<int>> agroups)
+    : n(amat.Height()), groups(std::move(agroups))
+  {
+    auto pmat = dynamic_cast<const SparseMatrix<double>*> (&amat);
+    if (!pmat)
+      throw Exception("BlockTridiagonalInverse: needs a SparseMatrix<double>");
+    const SparseMatrix<double> & mat = *pmat;
+    static Timer t("BlockTridiagonalInverse::Setup"); RegionTimer reg(t);
+    size_t ng = groups.Size();
+    Array<int> gof(n), pos(n);
+    gof = -1; pos = -1;
+    for (size_t j = 0; j < ng; j++)
+      for (size_t r = 0; r < groups[j].Size(); r++)
+        {
+          int d = groups[j][r];
+          if (d < 0 || size_t(d) >= n)
+            throw Exception("BlockTridiagonalInverse: dof " + ToString(d) + " out of range");
+          if (gof[d] != -1)
+            throw Exception("BlockTridiagonalInverse: dof " + ToString(d) + " in two groups");
+          gof[d] = j; pos[d] = r;
+        }
+    Uinv.SetSize(ng); G.SetSize(ng); B.SetSize(ng);
+    for (size_t j = 0; j < ng; j++)
+      {
+        size_t nj = groups[j].Size();
+        size_t nn = j+1 < ng ? groups[j+1].Size() : 0;
+        size_t np = j > 0 ? groups[j-1].Size() : 0;
+        Matrix<double> A(nj, nj), Bj(nj, nn), Cj(nj, np);
+        A = 0.0; Bj = 0.0; Cj = 0.0;
+        for (size_t r = 0; r < nj; r++)
+          {
+            int row = groups[j][r];
+            auto cols = mat.GetRowIndices(row);
+            auto vals = mat.GetRowValues(row);
+            for (size_t k = 0; k < cols.Size(); k++)
+              {
+                int c = cols[k];
+                int g = gof[c];
+                if (g < 0) continue;
+                if (size_t(g) == j) A(r, pos[c]) += vals[k];
+                else if (size_t(g) == j+1) Bj(r, pos[c]) += vals[k];
+                else if (j > 0 && size_t(g) == j-1) Cj(r, pos[c]) += vals[k];
+                else if (vals[k] != 0.0)
+                  throw Exception("BlockTridiagonalInverse: group " + ToString(j) + " couples to group "
+                                  + ToString(g) + " (not a neighbour)");
+              }
+          }
+        Matrix<double> U(nj, nj);
+        U = A;
+        if (j > 0)
+          {
+            G[j].SetSize(nj, groups[j-1].Size());
+            G[j] = Cj * Uinv[j-1];
+            U -= G[j] * B[j-1];
+          }
+        LapackInverse (U);
+        Uinv[j] = std::move(U);
+        B[j] = std::move(Bj);
+      }
+  }
+
+  size_t BlockTridiagonalInverse :: NStored () const
+  {
+    size_t s = 0;
+    for (size_t j = 0; j < groups.Size(); j++)
+      s += Uinv[j].Height()*Uinv[j].Width() + G[j].Height()*G[j].Width() + B[j].Height()*B[j].Width();
+    return s;
+  }
+
+  void BlockTridiagonalInverse :: Mult (const BaseVector & x, BaseVector & y) const
+  {
+    static Timer t("BlockTridiagonalInverse::Mult"); RegionTimer reg(t);
+    FlatVector<double> fx = x.FV<double>();
+    FlatVector<double> fy = y.FV<double>();
+    size_t ng = groups.Size();
+    Array<Vector<double>> z(ng);
+    for (size_t j = 0; j < ng; j++)
+      {
+        z[j].SetSize(groups[j].Size());
+        for (size_t r = 0; r < groups[j].Size(); r++)
+          z[j](r) = fx(groups[j][r]);
+        if (j > 0)
+          z[j] -= G[j] * z[j-1];
+      }
+    fy = 0.0;
+    Vector<double> ynext, yj, tmp;
+    for (size_t jj = ng; jj-- > 0; )
+      {
+        tmp.SetSize(groups[jj].Size());
+        tmp = z[jj];
+        if (jj+1 < ng)
+          tmp -= B[jj] * ynext;
+        yj.SetSize(groups[jj].Size());
+        yj = Uinv[jj] * tmp;
+        for (size_t r = 0; r < groups[jj].Size(); r++)
+          fy(groups[jj][r]) = yj(r);
+        ynext.SetSize(yj.Size());
+        ynext = yj;
+      }
+  }
+
+  void BlockTridiagonalInverse :: MultAdd (double s, const BaseVector & x, BaseVector & y) const
+  {
+    VVector<double> tmp(n);
+    Mult (x, tmp);
+    y.Add (s, tmp);
+  }
+
 }

@@ -3619,8 +3619,27 @@ namespace ngcomp
                          
                          // *testout << "residuum = " << resi << endl;
                          
-                         LapackInverse (ai);
-                         wi = ai * resi;
+                         if constexpr (is_same<SCAL,double>::value)
+                           {
+                             // LU solve instead of a full inverse (one interior solve per element: getrf+getrs
+                             // is about a third of the flops of getrf+getri+gemv); ai is row major, so factor
+                             // its transpose and solve with 'T' (as LapackLU<RowMajor>)
+                             integer n = ai.Height(), lda = ai.Width(), nrhs = 1, info = 0;
+                             ArrayMem<integer,500> ipiv(n);
+                             wi = resi;
+                             if (n > 0)
+                               {
+                                 dgetrf(&n, &n, ai.Data(), &lda, ipiv.Data(), &info);
+                                 char trans = 'T';
+                                 integer ldb = n;
+                                 dgetrs(&trans, &n, &nrhs, ai.Data(), &lda, ipiv.Data(), wi.Data(), &ldb, &info);
+                               }
+                           }
+                         else
+                           {
+                             LapackInverse (ai);
+                             wi = ai * resi;
+                           }
                          
                          // *testout << "inv_ai = " << endl << inv_ai << endl;
                          
