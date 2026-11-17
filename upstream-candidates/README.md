@@ -140,6 +140,18 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   Not sent anywhere (rule above).
 
 ## New features on local branches
+- **Constant-D path of the host matrix-free operator** (2026-11-17): branch `feature-btdtb-constd` (on `ngsolve`
+  6bd2ba548), not merged yet. `MatrixFreeBTDTB` (`comp/matrixfree.cpp`, behind `BilinearForm(..., mf=MFOpts())`)
+  applies A_T = sum_ab G_ab(T) K_ab with K_ab = sum_q w_q By_a,q Bx_b,q^T contracted once per element class when the
+  element is affine and D does not depend on the integration point: one matrix product per 32 elements, no
+  integration points. `MFOpts(constd=False)` keeps the point-wise path; curved elements and varying coefficients
+  fall back. D is compared on its stored values, so region-wise and tensor coefficients qualify.
+  Test `tests/pytest/test_matfree_constd.py` (H1 2D/3D, region-wise, tensor, non-symmetric, mass, convection,
+  HCurl, VectorH1, fall-backs). Measured per application of the Laplacian on 8 cores of a 2 x 64-core Linux server:
+  2D p = 4/6/10 at 0.75-1.7e7 dofs 2.9x / 3.6x / 6.0x; 3D p = 4/6/10 at 2.5-8.5e6 dofs 2.8x / 8.1x / 27x; the
+  matrix-free operator becomes faster than the assembled matrix from p = 4 on. The GPU kernel (`gpu_btdtb.hpp`) is
+  unchanged. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
+  coefficients; `DiffOpDivVectorH1` has no `DimRef` (div-div on VectorH1 cannot be matrix-free).
 - **Dense linear algebra on `bla.Matrix`** (2026-11-09, gap `ngs-dense-linalg`): branch `feature-bla-dense-linalg`
   (356a2a604 + test fix f6e645036, on master 6e701b568), merged here (18694a474); in the fork from 6.2.2608-343.
   New `basiclinalg/dense_linalg.{hpp,cpp}` (C++: `DenseEigh`, `DenseEig`, `DenseSVD`, `DenseQR`, `DenseCholesky`,
