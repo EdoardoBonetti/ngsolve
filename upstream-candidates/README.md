@@ -149,8 +149,14 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   Test `tests/pytest/test_matfree_constd.py` (H1 2D/3D, region-wise, tensor, non-symmetric, mass, convection,
   HCurl, VectorH1, fall-backs). Measured per application of the Laplacian on 8 cores of a 2 x 64-core Linux server:
   2D p = 4/6/10 at 0.75-1.7e7 dofs 2.9x / 3.6x / 6.0x; 3D p = 4/6/10 at 2.5-8.5e6 dofs 2.8x / 8.1x / 27x; the
-  matrix-free operator becomes faster than the assembled matrix from p = 4 on. The GPU kernel (`gpu_btdtb.hpp`) is
-  unchanged. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
+  matrix-free operator becomes faster than the assembled matrix from p = 4 on (Apple M1 Max, 8 threads: 2.8-4.4x in
+  2D, 2.1-15x in 3D).
+  **Device kernel** (95e4bd4e2): `GPU_BTDTBMatrix` (`comp/gpu_btdtb.hpp`) gets the kernel `apply_btdtb_constd`
+  (y_T = sum_k G_k(T) K_k x_T as warp tiles, no integration points, no B^T stage) when the host operator has the
+  constant-D data. Test `tests/pytest/test_matfree_constd_device.py` passes on the host reference backend
+  (fp64, fp32, block sizes 8-32, several forms; 23 tests with the host file). **Not yet compiled or run with
+  CUDA or Metal, and not timed on a GPU**: that is the next step, on a build of this branch that is separate
+  from the shared one. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
   coefficients; `DiffOpDivVectorH1` has no `DimRef` (div-div on VectorH1 cannot be matrix-free).
 - **Dense linear algebra on `bla.Matrix`** (2026-11-09, gap `ngs-dense-linalg`): branch `feature-bla-dense-linalg`
   (356a2a604 + test fix f6e645036, on master 6e701b568), merged here (18694a474); in the fork from 6.2.2608-343.
