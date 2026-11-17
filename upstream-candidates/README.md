@@ -154,9 +154,15 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   **Device kernel** (95e4bd4e2): `GPU_BTDTBMatrix` (`comp/gpu_btdtb.hpp`) gets the kernel `apply_btdtb_constd`
   (y_T = sum_k G_k(T) K_k x_T as warp tiles, no integration points, no B^T stage) when the host operator has the
   constant-D data. Test `tests/pytest/test_matfree_constd_device.py` passes on the host reference backend
-  (fp64, fp32, block sizes 8-32, several forms; 23 tests with the host file). **Not yet compiled or run with
-  CUDA or Metal, and not timed on a GPU**: that is the next step, on a build of this branch that is separate
-  from the shared one. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
+  (fp64, fp32, block sizes 8-32, several forms; 23 tests with the host file). **CUDA (2026-11-17, one H100,
+  this branch at 707cffcdd)**: compiles unchanged with NVRTC, the 23 tests pass, and the result equals the
+  point-wise kernel to 2-8e-16 (fp64) / 1-2e-7 (fp32). Per application of the Laplacian on nested meshes, fp64,
+  point-wise / constant-D at the largest size: 2D p = 4/6/10 (1.2e8/6.8e7/4.7e7 dofs) 1.07x / 1.56x / 1.83x;
+  3D p = 4/6/10 (2.0e7/6.8e7/3.9e7 dofs) 1.10x / 1.65x / 3.80x, and 2.1x / 4.1x for p = 6/10 at 8.5e6/4.9e6 dofs.
+  Open: in 3D below ~1e7 dofs the apply is launch-bound, because the 24 element classes are launched one after
+  the other with ~10 groups each (p = 10: ~0.3 ms per launch, 7.6 ms at 6.3e5 dofs, 9.9 ms at 4.9e6); one launch
+  over all classes would fix it. The fp32 warp-tile path is slower than fp64 there (17.4 against 7.6 ms). Not
+  run with Metal. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
   coefficients; `DiffOpDivVectorH1` has no `DimRef` (div-div on VectorH1 cannot be matrix-free).
 - **Dense linear algebra on `bla.Matrix`** (2026-11-09, gap `ngs-dense-linalg`): branch `feature-bla-dense-linalg`
   (356a2a604 + test fix f6e645036, on master 6e701b568), merged here (18694a474); in the fork from 6.2.2608-343.
