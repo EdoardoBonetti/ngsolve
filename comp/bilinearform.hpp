@@ -37,6 +37,9 @@ namespace ngcomp
     bool timers = false;
     bool nonlinear = false;       // evaluate the form pointwise
     bool fp32 = false;            // single precision
+    // host: on affine elements with an element-wise constant D apply A_T = sum_k G_k(T) K_k with the
+    // reference matrices K_ab = sum_q w_q B_a,q^T B_b,q contracted once (no integration points in the apply)
+    bool constd = true;
 
     // additional options for GPU kernels:
     optional<string> write_GPU_kernel;   // if set, dump the generated GPU kernel to this file
@@ -46,11 +49,11 @@ namespace ngcomp
                    bool aonly_loadstore, bool aonly_loadstoreB,
                    int aBS_els, int aBS_ipts, int awarps, bool atimers,
                    bool anonlinear, bool afp32,
-                   optional<string> awrite_GPU_kernel)
+                   optional<string> awrite_GPU_kernel, bool aconstd = true)
       : fused(afused), generate_code(agencode), atomic(aatomic),
         only_loadstore(aonly_loadstore), only_loadstoreB(aonly_loadstoreB),
         BS_els(aBS_els), BS_ipts(aBS_ipts), warps(awarps), timers(atimers),
-        nonlinear(anonlinear), fp32(afp32),
+        nonlinear(anonlinear), fp32(afp32), constd(aconstd),
         write_GPU_kernel(std::move(awrite_GPU_kernel)) { }
   };
 
@@ -61,7 +64,8 @@ namespace ngcomp
         << "onlye_ls = " << opts.only_loadstore << endl
         << "onlye_lsB = " << opts.only_loadstoreB << endl
         << "nonlinear = " << opts.nonlinear << endl
-        << "fp32 = " << opts.fp32 << endl;
+        << "fp32 = " << opts.fp32 << endl
+        << "constd = " << opts.constd << endl;
     return ost;
   }
     
@@ -1117,6 +1121,12 @@ namespace ngcomp
                                  FlatVector<double>, size_t numels);
     
     lib_function compiled_function = nullptr;
+
+    // constant-D path of the host apply (see MatFreeOptions::constd): set up when the form is linear, the elements
+    // are affine and D is constant per element; A_T x_T = constd_K * (g(T) (x) x_T)
+    Matrix<> constd_K;   // locdofsy x (nk*locdofsx): the reference matrices K_k side by side
+    Matrix<> constd_G;   // elements x nk: the entries of T_y^T D T_x per element
+    void SetupConstD ();
     
     // element geometry stored as VectorH1 ? 
     MatrixFreeBTDTB (shared_ptr<CoefficientFunction> aform,
@@ -1140,6 +1150,9 @@ namespace ngcomp
 
     int VHeight() const override { return height; }
     int VWidth() const override { return width; }
+
+    BaseMatrix::OperatorInfo GetOperatorInfo () const override
+    { return { constd_K.Height() ? "MatrixFreeBTDTB-constD" : "MatrixFreeBTDTB", size_t(height), size_t(width) }; }
     
     virtual void MultAdd (double s, const BaseVector & x, BaseVector & y) const override;
   };

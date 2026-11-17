@@ -693,6 +693,138 @@ namespace ngcomp
       }
     ;
   }
+
+
+  /*
+    Constant-D path. On an affine element with an element-wise constant coefficient the transformation T of the
+    differential operators and D do not depend on the integration point, so
+        A_T = sum_q w_q B_q^T (T_y^T D T_x) B_q = sum_{a,b} G_ab(T) K_ab,   K_ab = sum_q w_q By(.,a,q) Bx(.,b,q)^T,
+    with G(T) = T_y^T D T_x in reference components. The K_ab are contracted once (this matrix holds one element
+    class), the apply is one matrix product per batch of elements and no integration points.
+    If G is symmetric for every element, K_ab and K_ba are merged (d(d+1)/2 instead of d^2 products).
+  */
+  void MatrixFreeBTDTB :: SetupConstD ()
+  {
+    auto [locdofsx, dimxref, nip] = Bx.Shape();
+    auto [locdofsy, dimyref, nip_] = By.Shape();
+    auto [numels,dimy,dimx,nipD] = D.Shape();
+    auto [numels2,dimr,dims,nipJ] = Jacobi.Shape();
+    constd_K.SetSize(0,0);
+    constd_G.SetSize(0,0);
+    if (!opts.constd || opts.nonlinear || opts.generate_code || opts.only_loadstore || opts.only_loadstoreB)
+      return;
+    // affine volume elements only: one Jacobian per element, no element-boundary integral
+    if (!affine || nipJ != 1 || numels == 0 || facetnr.Size())
+      return;
+    // D must not depend on the integration point. The symbolic flag ElementwiseConstant() (nipD == 1) is
+    // conservative (region-wise and tensor coefficients report false), so the stored D is compared point by point.
+    if (nipD > 1)
+      {
+        std::atomic<bool> constant { true };
+        ParallelForRange (Range(numels), [&](IntRange r) {
+          for (auto i : r)
+            {
+              double dmax = 0, ddiff = 0;
+              for (size_t a = 0; a < dimy; a++)
+                for (size_t b = 0; b < dimx; b++)
+                  for (size_t j = 0; j < nipD; j++)
+                    {
+                      dmax = max2(dmax, fabs(D(i,a,b,j)));
+                      ddiff = max2(ddiff, fabs(D(i,a,b,j)-D(i,a,b,0)));
+                    }
+              if (ddiff > 1e-12*dmax) { constant = false; return; }
+            }
+        });
+        if (!constant) return;
+      }
+
+    Tensor<3> ghat(numels, dimyref, dimxref);
+    ParallelForRange (Range(numels), [&](IntRange r) {
+      auto &lh = TLHeap();
+      static IntegrationPoint dummyip;
+      Switch<3> (dimr-1, [&] (auto dimrm1) {
+        Switch<dimrm1.value+1> (dims-1, [&] (auto dimsm1) {
+          constexpr int DS = dimsm1.value+1;
+          constexpr int DR = dimrm1.value+1;
+          MatFreeTrafo<DS,DR> eltrafo(DS==2?ET_TRIG:ET_TET);
+          for (auto i : r)
+            {
+              HeapReset hr(lh);
+              MappedIntegrationPoint<DS,DR> mip(dummyip, eltrafo, Vec<DR>(0), Mat<DR,DS>(Jacobi(i, STAR, STAR, 0)));
+              FlatMatrix<> tx(dimx, dimxref, lh), ty(dimy, dimyref, lh);
+              tx = 0.0; ty = 0.0;
+              for (size_t k : Range(diffopsx))
+                {
+                  FlatMatrix<> t(ranges_x[k].Size(), ranges_xref[k].Size(), lh);
+                  diffopsx[k]->CalcTransformationMatrix(mip, t, lh);
+                  tx.Rows(ranges_x[k]).Cols(ranges_xref[k]) = t;
+                }
+              for (size_t k : Range(diffopsy))
+                {
+                  FlatMatrix<> t(ranges_y[k].Size(), ranges_yref[k].Size(), lh);
+                  diffopsy[k]->CalcTransformationMatrix(mip, t, lh);
+                  ty.Rows(ranges_y[k]).Cols(ranges_yref[k]) = t;
+                }
+              FlatMatrix<> dt(dimy, dimxref, lh), gt(dimyref, dimxref, lh);
+              dt = D(i, STAR, STAR, 0) * tx;
+              gt = Trans(ty) * dt;
+              for (size_t a = 0; a < dimyref; a++)
+                for (size_t b = 0; b < dimxref; b++)
+                  ghat(i,a,b) = gt(a,b);
+            }
+        });
+      });
+    });
+
+    bool symmetric = (dimxref == dimyref);
+    if (symmetric)
+      {
+        double gmax = 0, asym = 0;
+        for (size_t i = 0; i < numels; i++)
+          for (size_t a = 0; a < dimyref; a++)
+            for (size_t b = 0; b < dimxref; b++)
+              {
+                gmax = max2(gmax, fabs(ghat(i,a,b)));
+                asym = max2(asym, fabs(ghat(i,a,b)-ghat(i,b,a)));
+              }
+        symmetric = asym <= 1e-13*gmax;
+      }
+
+    Array<IVec<2>> pairs;
+    for (size_t a = 0; a < dimyref; a++)
+      for (size_t b = (symmetric ? a : 0); b < dimxref; b++)
+        pairs.Append (IVec<2>(a,b));
+    size_t nk = pairs.Size();
+
+    constd_K.SetSize (locdofsy, nk*locdofsx);
+    Matrix<> wy(locdofsy, nip), bx(locdofsx, nip);
+    auto contract = [&] (size_t a, size_t b, size_t k, bool add)
+    {
+      // K_ab = (By_a W) Bx_b^T as one matrix product
+      for (size_t j = 0; j < nip; j++)
+        {
+          for (size_t rr = 0; rr < locdofsy; rr++) wy(rr,j) = weights(j) * By(rr,a,j);
+          for (size_t c = 0; c < locdofsx; c++) bx(c,j) = Bx(c,b,j);
+        }
+      auto Kk = constd_K.Cols(k*locdofsx, (k+1)*locdofsx);
+      if (add)
+        Kk += wy * Trans(bx);
+      else
+        Kk = wy * Trans(bx);
+    };
+    for (size_t k = 0; k < nk; k++)
+      {
+        size_t a = pairs[k][0], b = pairs[k][1];
+        contract (a, b, k, false);
+        if (symmetric && a != b)
+          contract (b, a, k, true);
+      }
+
+    constd_G.SetSize (numels, nk);
+    for (size_t i = 0; i < numels; i++)
+      for (size_t k = 0; k < nk; k++)
+        constd_G(i,k) = ghat(i, pairs[k][0], pairs[k][1]);
+  }
   
 
 
@@ -713,7 +845,45 @@ namespace ngcomp
     
     auto fx = x.FV<double>();
     auto fy = y.FV<double>();
-    
+
+    if (constd_K.Height())
+      {
+        // constant-D path: per batch of elements Y = K * (g (x) X), no integration points
+        static Timer tcd("MatrixFreeBTDTB - constD"); RegionTimer rcd(tcd);
+        const size_t nk = constd_G.Width();
+        constexpr size_t NB = 32;
+        size_t nbatches = (numels+NB-1) / NB;
+        ParallelForRange (Range(nbatches), [&](IntRange r) {
+          Matrix<> xt(nk*locdofsx, NB), yb(locdofsy, NB);
+          for (auto ib : r)
+            {
+              size_t e0 = ib*NB, nb = min2(NB, size_t(numels)-e0);
+              if (nb < NB) xt = 0.0;
+              for (size_t e = 0; e < nb; e++)
+                {
+                  FlatArray<DofId> dx = dofx[e0+e];
+                  for (size_t c = 0; c < locdofsx; c++)
+                    {
+                      double xv = fx(dx[c]);
+                      for (size_t k = 0; k < nk; k++)
+                        xt(k*locdofsx+c, e) = constd_G(e0+e,k) * xv;
+                    }
+                }
+              yb = constd_K * xt;
+              for (size_t e = 0; e < nb; e++)
+                {
+                  FlatArray<DofId> dy = dofy[e0+e];
+                  if (opts.atomic)
+                    for (size_t j = 0; j < locdofsy; j++)
+                      AtomicAdd (fy(dy[j]), s*yb(j,e));
+                  else
+                    for (size_t j = 0; j < locdofsy; j++)
+                      fy(dy[j]) += s*yb(j,e);
+                }
+            }
+        });
+        return;
+      }
 
 
     // VER1:
@@ -1582,6 +1752,7 @@ namespace ngcomp
                 mfmat->Bgeo = std::move(Bgeo);
                 mfmat->Sgeo = std::move(Sgeo);
                 mfmat->DDgeo = std::move(DDgeo);
+                mfmat->SetupConstD();   // after affine, facetnr are known
                 mat = mfmat;
                                                     
               }
