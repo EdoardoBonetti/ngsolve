@@ -52,6 +52,10 @@ namespace ngcomp
     ngs_gpu::TypedBuffer<int> buffer_dofx, buffer_dofy, buffer_domain;
     ngs_gpu::TypedBuffer<REAL> buffer_bmatx, buffer_bmaty;
     ngs_gpu::TypedBuffer<REAL> buffer_weights, buffer_geocoefs, buffer_bgeo, buffer_sgeo, buffer_ddgeo;
+    // constant-D path (MatrixFreeBTDTB::constd_K set): the kernel applies sum_k G_k(T) K_k x_T, see the constructor;
+    // buffer_bmatx then holds the reference matrices K_k, buffer_gcoef the nk coefficients per element
+    bool constd = false;
+    ngs_gpu::TypedBuffer<REAL> buffer_gcoef;
     
   public:
     GPU_BTDTBMatrix (const BaseMatrix& mat);
@@ -66,7 +70,8 @@ namespace ngcomp
     virtual int VWidth() const override { return w; }
     virtual void MultAdd (double s, const BaseVector & x, BaseVector & y) const override;
     virtual BaseMatrix::OperatorInfo GetOperatorInfo () const override
-    { return { string("GPU_BTDTBMatrix<") + (std::is_same_v<REAL,double> ? "double" : "float") + ">", size_t(h), size_t(w) }; }
+    { return { string("GPU_BTDTBMatrix<") + (std::is_same_v<REAL,double> ? "double" : "float") + ">"
+               + (constd ? "-constD" : ""), size_t(h), size_t(w) }; }
     
   };
 
@@ -154,6 +159,246 @@ namespace ngcomp
       throw Exception("GPU_BTDTBMatrix: 16-bit index tables need locdofs, nip < 65536");
     buffer_dofx = IntervalBases (pmat->dofx, locdofsx, nrunsx, runofx, offofx);
     buffer_dofy = IntervalBases (pmat->dofy, locdofsy, nrunsy, runofy, offofy);
+
+    if (pmat->constd_K.Height())
+      {
+        /*
+          Constant-D path: affine elements, D independent of the integration point. The host operator has
+          contracted K_k (locdofsy x locdofsx, k < nk) and the nk numbers G_k per element, and
+          y_T = sum_k G_k(T) K_k x_T. Per batch of BS_els elements and block of BS_ipts output rows the kernel forms
+          the nk warp tiles K_k[rows] * X (the product of the Bx stage, with K in place of B), then every thread
+          combines them with the G_k of its element and adds the result to y. No integration points, no B^T stage.
+        */
+        constd = true;
+        warps = pmat->opts.warps;
+        int nk = pmat->constd_G.Width();
+        int nrow_pad = RoundUp(int(locdofsy), BS_ipts);
+        size_t kstride = RoundUp<8>(locdofsx);
+        buffer_bmatx = NewSharedBuffer(size_t(nk)*nrow_pad*kstride);
+        FlatTensor<3,REAL> dk(nk, nrow_pad, kstride, buffer_bmatx.HostData());
+        dk = 0;
+        for (int k = 0; k < nk; k++)
+          for (int r = 0; r < int(locdofsy); r++)
+            for (int c = 0; c < int(locdofsx); c++)
+              dk(k,r,c) = pmat->constd_K(r, k*locdofsx+c);
+        buffer_gcoef = NewSharedBuffer(size_t(ne)*nk);
+        for (int e = 0; e < ne; e++)
+          for (int k = 0; k < nk; k++)
+            buffer_gcoef.HostData()[size_t(e)*nk+k] = pmat->constd_G(e,k);
+
+        string code = code_gpukernel + code_tinybla +
+          R"(
+      using namespace tinybla;
+
+      template <uint N>
+      constexpr uint RoundUp (uint i) { return N * ( (i+N-1) / N ); }
+
+      typedef $REAL Real;
+
+      CONSTANT_ARRAY(unsigned short, runof_x, $LOCDOFSX) = $RUNOFX;
+      CONSTANT_ARRAY(unsigned short, offof_x, $LOCDOFSX) = $OFFOFX;
+      CONSTANT_ARRAY(unsigned short, runof_y, $LOCDOFSY) = $RUNOFY;
+      CONSTANT_ARRAY(unsigned short, offof_y, $LOCDOFSY) = $OFFOFY;
+
+#ifdef __CUDACC__
+      // element vector view (el, dof): fp32 over transposed storage [dof][el], fp64 over [el][dof]
+      template <typename T, uint NEL, uint NDOF, typename TP>
+      __device__ __forceinline__ auto MakeElvecView (TP raw)
+      {
+        if constexpr (sizeof(T) == 4) return MakeBareMatrix<RowMajor>(raw, ic<NEL>()).Transpose();
+        else return MakeBareMatrix<RowMajor>(raw, ic<NDOF>());
+      }
+#endif
+
+      KERNEL(apply_btdtb_constd,
+             GLOBAL_IN(Real, x),
+             $YARG,
+             GLOBAL_IN(int,   basex),
+             GLOBAL_IN(int,   basey),
+             GLOBAL_IN(Real, kmat),
+             GLOBAL_IN(Real, gcoef),
+             VALUE(Real, s),
+             VALUE(int, ne_))
+      {
+      uint tid = LOCAL_ID_X;
+      uint bid  = GROUP_ID_X;
+      uint bdim  = GROUP_SIZE_X;
+
+      int warpIdx = tid/32;
+      const uint ne = ne_;
+      constexpr uint nk = $NK;
+      constexpr uint bs_rows = $BS_IPTS;
+      constexpr uint locdofsx = $LOCDOFSX;
+      constexpr uint locdofsy = $LOCDOFSY;
+      constexpr uint nrunsx = $NRUNSX;
+      constexpr uint nrunsy = $NRUNSY;
+      constexpr uint locdofsx_roundup = RoundUp<8> (locdofsx);
+      constexpr uint nrow_padded = RoundUp<bs_rows> (locdofsy);   // row stride of the K_k
+
+#ifdef __CUDACC__
+#if ($DYN_SMEM==1)
+      extern __shared__ __align__(16) unsigned char ngs_dyn_smem[];
+      Real * elvecx_raw = reinterpret_cast<Real*> (ngs_dyn_smem);
+      Real * tiles_raw = elvecx_raw + RoundUp<8> ($BS_ELS*locdofsx_roundup);
+      Real * gsh = tiles_raw + RoundUp<8> (nk*$BS_IPTS*$BS_ELS);
+#else
+      SHARED(Real, elvecx_raw, $BS_ELS*locdofsx_roundup);
+      SHARED(Real, tiles_raw, nk*$BS_IPTS*$BS_ELS);
+      SHARED(Real, gsh, nk*$BS_ELS);
+#endif
+      auto mat_elvecx = MakeElvecView<Real, $BS_ELS, locdofsx_roundup>(elvecx_raw);
+      auto mat_tiles = MakeRotMatrix<$BS_ELS,2,1,true>(tiles_raw);
+#else
+      SHARED_2D(Real, elvecx, $BS_ELS, locdofsx_roundup);
+      SHARED_2D(Real, tiles, nk*$BS_IPTS, $BS_ELS);
+      SHARED(Real, gsh, nk*$BS_ELS);
+      auto mat_elvecx = MakeBareMatrix<RowMajor>(elvecx);
+      auto mat_tiles = MakeBareMatrix<RowMajor>(tiles);
+#endif
+      auto mat_kmat = MakeBareMatrix<RowMajor>(kmat, locdofsx_roundup);
+
+      // one group per element batch
+      { uint baseelem = bid*$BS_ELS;
+      if (baseelem >= ne) return;
+
+      // zero the padding columns of elvecx, the valid ones are loaded below
+      if constexpr (locdofsx_roundup > locdofsx)
+        {
+          constexpr uint npad = locdofsx_roundup - locdofsx;
+          for (uint i = tid; i < $BS_ELS*npad; i += bdim)
+            (*mat_elvecx.Addr(i/npad,locdofsx + i%npad)) = 0;
+        }
+
+      // load element vectors
+      for (uint i = tid; i < $BS_ELS*locdofsx; i += bdim)
+        {
+           uint dofnr = i % locdofsx;
+           uint locelnr = i / locdofsx;
+           uint elnr = baseelem + locelnr;
+           (*mat_elvecx.Addr(locelnr,dofnr)) = (elnr < ne)
+             ? x[basex[elnr*nrunsx+runof_x[dofnr]] + offof_x[dofnr]] : 0;
+        }
+
+      // the nk coefficients of every element of the batch
+      for (uint i = tid; i < nk*$BS_ELS; i += bdim)
+        gsh[i] = (baseelem + i/nk < ne) ? gcoef[baseelem*nk + i] : 0;
+
+      BARRIER();
+
+      static_assert($BS_IPTS % 8 == 0 && $BS_ELS % 8 == 0, "BS_ipts and BS_els must be multiples of 8");
+
+      for (uint row0 = 0; row0 < nrow_padded; row0 += $BS_IPTS)
+        {
+          // one warp tile per k: rows [row0, row0+BS_IPTS) of K_k times the element vectors
+          for (uint k = warpIdx; k < nk; k += $WARPS)
+            {
+              WarpMatrix<$BS_IPTS,$BS_ELS,Real> tile = 0;
+              auto mb = mat_elvecx.SubMatrix(0, 0);
+              auto ma = mat_kmat.SubMatrix(row0+nrow_padded*k, 0);
+              tile.AddMM<8*$DOFX_TILES>(ma, mb.Transpose(), tid);
+              tile.Store(mat_tiles.SubMatrix($BS_IPTS*k, 0), tid);
+            }
+
+          BARRIER();
+
+          // combine with the coefficients of the element and add to y
+          LOOP_NO_UNROLL
+          for (uint i = tid; i < bs_rows*$BS_ELS; i += bdim)
+            {
+              uint locelnr = i % $BS_ELS;
+              uint locrow = i / $BS_ELS;
+              uint elnr = baseelem + locelnr;
+              uint row = row0 + locrow;
+              if (elnr < ne && row < locdofsy)
+                {
+                  Real acc = 0;
+                  for (uint k = 0; k < nk; k++)
+                    acc += gsh[locelnr*nk+k] * (*mat_tiles.Addr(locrow+k*bs_rows,locelnr));
+                  uint dof = basey[elnr*nrunsy+runof_y[row]] + offof_y[row];
+#if ($ATOMIC==1)
+                  ATOMIC_ADD(&y[dof], s*acc);
+#else
+                  y[dof] += s*acc;
+#endif
+                }
+            }
+
+          BARRIER();
+        }
+
+      }
+    }
+)";
+
+        auto InitListC = [] (FlatArray<int> a)
+        {
+          string s = "{";
+          for (auto i : Range(a))
+            { if (i) s += ","; s += ToString(a[i]); }
+          return s+"}";
+        };
+        code = Substitute(code, "$YARG", pmat->opts.atomic
+                          ? "GLOBAL_ATOMIC(Real, y)" : "GLOBAL(Real, y)");
+        {
+          auto r8 = [] (size_t n) { return RoundUp<8>(n); };
+          size_t bs = pmat->opts.BS_els;
+          dyn_group_bytes = sizeof(REAL) * (r8(bs*r8(locdofsx)) + r8(size_t(nk)*BS_ipts*bs) + size_t(nk)*bs);
+          if (dyn_group_bytes <= 48*1024 || !device->MaxGroupMemoryOptIn())
+            dyn_group_bytes = 0;
+        }
+        code = Substitute(code, "$DYN_SMEM", dyn_group_bytes ? "1" : "0");
+        code = Substitute(code, "$BS_ELS", ToString(pmat->opts.BS_els)+" /*BS_ELS*/ ");
+        code = Substitute(code, "$BS_IPTS", ToString(BS_ipts)+" /*BS_IPTS*/ ");
+        code = Substitute(code, "$WARPS", ToString(warps)+" /*warps*/ ");
+        code = Substitute(code, "$DOFX_TILES", ToString(RoundUp<8>(locdofsx)/8) +" /* DOFX_TILES */ ");
+        code = Substitute(code, "$NK", ToString(nk));
+        code = Substitute(code, "$NRUNSX", ToString(nrunsx));
+        code = Substitute(code, "$NRUNSY", ToString(nrunsy));
+        code = Substitute(code, "$RUNOFX", InitListC(runofx));
+        code = Substitute(code, "$OFFOFX", InitListC(offofx));
+        code = Substitute(code, "$RUNOFY", InitListC(runofy));
+        code = Substitute(code, "$OFFOFY", InitListC(offofy));
+        code = Substitute(code, "$LOCDOFSX", ToString(locdofsx));
+        code = Substitute(code, "$LOCDOFSY", ToString(locdofsy));
+        code = Substitute(code, "$ATOMIC", ToString(pmat->opts.atomic));
+        if constexpr (std::is_same_v<REAL,float>)
+          code = Substitute(code, "$REAL", "float");
+        else
+          code = Substitute(code, "$REAL", "double");
+
+        if (pmat->opts.write_GPU_kernel)
+          ofstream(*pmat->opts.write_GPU_kernel) << code;
+
+        bool cached = false;
+        {
+          static std::map<std::pair<Device*, string>, shared_ptr<Library>> cache;
+          static std::mutex mutex;
+          std::lock_guard<std::mutex> lock(mutex);
+          auto & entry = cache[{device.get(), code}];
+          if (!entry)
+            entry = device->CompileSource (code);
+          else
+            cached = true;
+          library = entry;
+        }
+        kernel = library->GetKernel ("apply_btdtb_constd");
+        if (dyn_group_bytes)
+          {
+            size_t total = dyn_group_bytes + kernel->Info().shared_bytes;
+            if (total > device->MaxGroupMemoryOptIn())
+              throw std::runtime_error("GPU_BTDTBMatrix (constant D): kernel uses too much shared data: "
+                                       + ToString(total) + " bytes, device allows "
+                                       + ToString(device->MaxGroupMemoryOptIn()) + " (reduce BS_els)");
+            kernel->SetMaxDynamicGroupMemory (dyn_group_bytes);
+          }
+        ngroups = (ne+pmat->opts.BS_els-1)/pmat->opts.BS_els;
+        if (getenv("NGS_BTDTB_INFO"))
+          cout << "apply_btdtb_constd: " << (cached ? "cached " : "compiled ") << kernel->Info(warps*32)
+               << " groups=" << ngroups << " groupsize=" << warps*32 << " nk=" << nk
+               << " locdofs x/y=" << locdofsx << "/" << locdofsy
+               << " dynamic shared=" << dyn_group_bytes << "B" << endl;
+        return;
+      }
 
     int nip_pad = RoundUp(nip,BS_ipts), nip0 = RoundDown(nip,BS_ipts), nip_rem = nip-nip0;
     auto TableSize = [&] (int nrows, int stride) { return size_t(nrows)*(nip_pad+BS_ipts)*stride; };
@@ -992,6 +1237,15 @@ R"(
 
     DeviceVectorWrapper<REAL> dvx(x);
     DeviceVectorWrapper<REAL> dvy(y);
+
+    if (constd)
+      {
+        queue->Launch (*kernel, Dim3(ngroups), Dim3(warps*32),
+                       { dvx.DevArgRO(), dvy.DevArgRW(),
+                         buffer_dofx, buffer_dofy,
+                         buffer_bmatx, buffer_gcoef, REAL(s), int(ne) }, dyn_group_bytes);
+        return;
+      }
 
     queue->Launch (*kernel, Dim3(ngroups), Dim3(warps*32),
                    { dvx.DevArgRO(), dvy.DevArgRW(),
