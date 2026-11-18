@@ -209,6 +209,10 @@ Knowledge repo (one HCurl GridFunction on a mesh refined 6 times, then Refine():
 also on one thread; no crash with H1/HDiv/L2 GridFunctions or a bare HCurl space). Workaround: delete GridFunctions before Refine().
 The "realcompile of nested Diff crashes" seen in the same script does not reproduce alone; it only raises the crash rate of this bug.
 Not located yet (ASAN build to do). KG `ngs-bug-refine-live-hcurl-gf`.
+**Located and fixed (2026-11-18), branch `mr/fix-hcurl-refined-space`:** `NedelecFESpace::Update` kept one `nelevel` entry
+per update, so a space created on a refined mesh had too few; `EdgeProlongation::ProlongateInline` then read
+`GetNDofLevel(L+1)` beyond the array. Reproducer: master 10/12 crashes, branch 0/12; test `test_hcurl_refined_space.py`.
+Not yet merged into `ngsolve`.
 
 ## keep_internal=False: harmonic_extension / harmonic_extension_trans / inner_solve segfault (2026-11-13)
 Reproducer `keep_internal_operators.py` (HDG Poisson). With `condense=True, keep_internal=False` the three static-
@@ -216,6 +220,9 @@ condensation operators crash when applied; `ComputeInternal` works. Proposal: re
 in those operators (as the flag doc promises) or raise a Python error. Workaround in use (DSS `hdg.py`,
 `keep_internal=False`): condensed RHS = r − A·ComputeInternal(0, r) with the matrix-free Jacobian, interiors by
 `ComputeInternal(x, r)`. Not fixed in the fork yet. KG `ngs-bug-keep-internal-operators`.
+**2026-11-18:** upstream master no longer crashes (the properties return None). Branch
+`mr/fix-keep-internal-operators-error` raises a ValueError naming ComputeInternal and corrects the flag doc
+(`test_keep_internal_operators.py`). Not yet merged into `ngsolve`.
 
 ## SparseMatrix.Extract(rows, cols) (2026-11-13; branch feature-sparse-extract, 896199643)
 Native submatrix A[rows, cols] (real and complex), numpy int arrays read directly, ParallelFor count and fill, sorted
@@ -304,6 +311,10 @@ Field lines against today's master (which traces in parallel since 2231ddaf), 46
 **Pitfall found on the way.** A second superbuild found Netgen.app through PATH (`/Applications/Netgen.app/Contents/MacOS`),
 not only through NETGENDIR: NGSolve compiled against the fork's netgen headers and segfaulted in `Mesh()`.
 `mr/build.sh` removes Netgen.app from PATH, pins `Netgen_DIR`, refuses a wrong cache and smoke-tests a mesh.
+
+Later the same day: refine-cluster MR reduced to one commit (the profiling timers dropped), two new MR branches for the
+bugs above (`fix-hcurl-refined-space`, `fix-keep-internal-operators-error`), the NGSolve-update session's duplicate
+`mr/<slug>` branches deleted (SHAs in `mr/deleted_duplicate_branches.txt`), `update.sh` merges `gitlab/master`.
 
 **Not pushed.** Each MR is pushed and opened only on Edoardo's yes for that MR. Open points: the dual-inverse fix is also
 GitHub PR NGSolve/ngsolve#102 (left untouched); the netgen field-lines MR replaces the loop of Schöberl's 2231ddaf
