@@ -87,7 +87,12 @@ namespace ngcomp
     
     if (level == nelevel.Size())
       return;
-    
+
+    // a space created on an already refined mesh starts at mesh level `level`: the earlier levels
+    // get the current edge count (identity transfer), so that nelevel is indexed by the mesh level as
+    // GetNDofLevel(finelevel) in EdgeProlongation expects (it read beyond the array otherwise)
+    while (nelevel.Size() < level-1)
+      nelevel.Append (ned);
     nelevel.Append (ned);
 
     /*
