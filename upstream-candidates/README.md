@@ -140,6 +140,30 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   Not sent anywhere (rule above).
 
 ## New features on local branches
+- **Constant-D path of the host matrix-free operator** (2026-11-17): branch `feature-btdtb-constd` (on `ngsolve`
+  6bd2ba548), not merged yet. `MatrixFreeBTDTB` (`comp/matrixfree.cpp`, behind `BilinearForm(..., mf=MFOpts())`)
+  applies A_T = sum_ab G_ab(T) K_ab with K_ab = sum_q w_q By_a,q Bx_b,q^T contracted once per element class when the
+  element is affine and D does not depend on the integration point: one matrix product per 32 elements, no
+  integration points. `MFOpts(constd=False)` keeps the point-wise path; curved elements and varying coefficients
+  fall back. D is compared on its stored values, so region-wise and tensor coefficients qualify.
+  Test `tests/pytest/test_matfree_constd.py` (H1 2D/3D, region-wise, tensor, non-symmetric, mass, convection,
+  HCurl, VectorH1, fall-backs). Measured per application of the Laplacian on 8 cores of a 2 x 64-core Linux server:
+  2D p = 4/6/10 at 0.75-1.7e7 dofs 2.9x / 3.6x / 6.0x; 3D p = 4/6/10 at 2.5-8.5e6 dofs 2.8x / 8.1x / 27x; the
+  matrix-free operator becomes faster than the assembled matrix from p = 4 on (Apple M1 Max, 8 threads: 2.8-4.4x in
+  2D, 2.1-15x in 3D).
+  **Device kernel** (95e4bd4e2): `GPU_BTDTBMatrix` (`comp/gpu_btdtb.hpp`) gets the kernel `apply_btdtb_constd`
+  (y_T = sum_k G_k(T) K_k x_T as warp tiles, no integration points, no B^T stage) when the host operator has the
+  constant-D data. Test `tests/pytest/test_matfree_constd_device.py` passes on the host reference backend
+  (fp64, fp32, block sizes 8-32, several forms; 23 tests with the host file). **CUDA (2026-11-17, one H100,
+  this branch at 707cffcdd)**: compiles unchanged with NVRTC, the 23 tests pass, and the result equals the
+  point-wise kernel to 2-8e-16 (fp64) / 1-2e-7 (fp32). Per application of the Laplacian on nested meshes, fp64,
+  point-wise / constant-D at the largest size: 2D p = 4/6/10 (1.2e8/6.8e7/4.7e7 dofs) 1.07x / 1.56x / 1.83x;
+  3D p = 4/6/10 (2.0e7/6.8e7/3.9e7 dofs) 1.10x / 1.65x / 3.80x, and 2.1x / 4.1x for p = 6/10 at 8.5e6/4.9e6 dofs.
+  Open: in 3D below ~1e7 dofs the apply is launch-bound, because the 24 element classes are launched one after
+  the other with ~10 groups each (p = 10: ~0.3 ms per launch, 7.6 ms at 6.3e5 dofs, 9.9 ms at 4.9e6); one launch
+  over all classes would fix it. The fp32 warp-tile path is slower than fp64 there (17.4 against 7.6 ms). Not
+  run with Metal. Found on the way: `ElementwiseConstant()` is false for region-wise (`MaterialCF`) and matrix
+  coefficients; `DiffOpDivVectorH1` has no `DimRef` (div-div on VectorH1 cannot be matrix-free).
 - **Dense linear algebra on `bla.Matrix`** (2026-11-09, gap `ngs-dense-linalg`): branch `feature-bla-dense-linalg`
   (356a2a604 + test fix f6e645036, on master 6e701b568), merged here (18694a474); in the fork from 6.2.2608-343.
   New `basiclinalg/dense_linalg.{hpp,cpp}` (C++: `DenseEigh`, `DenseEig`, `DenseSVD`, `DenseQR`, `DenseCholesky`,
