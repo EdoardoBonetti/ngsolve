@@ -1998,7 +1998,7 @@ flags : dict
      "Blocks cover [bounds[k], bounds[k+1]); y_k = inverses[k] * (x_k - lowers[k] * y[0:bounds[k]]);\n"
      "lowers[k] (height_k x bounds[k]) may be None.")
     .def(py::init<> ([] (vector<size_t> bounds, vector<shared_ptr<BaseMatrix>> inverses,
-                         vector<shared_ptr<BaseMatrix>> lowers)
+                         vector<OptPtr<BaseMatrix>> lowers)   // None allowed
                      {
                        Array<size_t> b(bounds.size());
                        for (size_t i = 0; i < bounds.size(); i++) b[i] = bounds[i];
