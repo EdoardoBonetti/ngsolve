@@ -632,38 +632,87 @@ lot of new non-zero entries in the matrix!\n" << endl;
   }
 
 
-  // blocks of B elements sorted by smallest vertex number, greedy coloring of blocks
+  // blocks of B elements sorted by smallest vertex number, greedy coloring of blocks.
+  // The sort is a counting sort by vertex, the dofs of each block are gathered in parallel
+  // (one GetDofNrs per element), the greedy coloring then runs over flat arrays only.
   static void BuildBlockColoring (const FESpace & fes, const MeshAccess & ma, VorB vb,
                                   Table<int> & blocks, Table<int> & coloring)
   {
     static Timer t("FESpace - block coloring"); RegionTimer reg(t);
-    Array<int> els, key;
-    for (size_t nr = 0; nr < ma.GetNE(vb); nr++)
+    static Timer tsort("FESpace - block coloring, sort");
+    static Timer tdofs("FESpace - block coloring, block dofs");
+    static Timer tgreedy("FESpace - block coloring, greedy");
+
+    tsort.Start();
+    size_t ne = ma.GetNE(vb);
+    size_t nv = ma.GetNV();
+    Array<int> key(ne);    // smallest vertex number, -1 where the space is not defined
+    ParallelForRange (ne, [&] (IntRange r)
       {
-        ElementId ei(vb, nr);
-        if (!fes.DefinedOn(ei)) continue;
-        int minv = numeric_limits<int>::max();
-        for (auto v : ma.GetElVertices(ei)) minv = min(minv, int(v));
-        els.Append(nr);
-        key.Append(minv);
-      }
-    Array<int> index(els.Size());
-    for (int i = 0; i < index.Size(); i++) index[i] = i;
-    QuickSortI (key, index);
+        for (size_t nr : r)
+          {
+            ElementId ei(vb, nr);
+            if (!fes.DefinedOn(ei)) { key[nr] = -1; continue; }
+            int minv = numeric_limits<int>::max();
+            for (auto v : ma.GetElVertices(ei)) minv = min(minv, int(v));
+            key[nr] = minv;
+          }
+      });
+    // stable counting sort by key
+    Array<size_t> first(nv+1);
+    first = 0;
+    for (int k : key)
+      if (k >= 0)
+        {
+          if (size_t(k) >= nv)
+            throw Exception ("FESpace block coloring: element vertex number "+ToString(k)
+                             +" >= number of vertices "+ToString(nv));
+          first[k+1]++;
+        }
+    for (size_t i = 0; i < nv; i++) first[i+1] += first[i];
+    size_t nels = first[nv];
+    Array<int> els(nels);
+    for (size_t nr = 0; nr < ne; nr++)
+      if (key[nr] >= 0) els[first[key[nr]]++] = nr;
 
     // smaller blocks on small meshes, to keep threads busy
-    size_t B = clamp<size_t> (els.Size() / (64*max(1, TaskManager::GetMaxThreads())), 16, 256);
-    size_t nb = (els.Size()+B-1) / B;
+    size_t B = clamp<size_t> (nels / (64*max(1, TaskManager::GetMaxThreads())), 16, 256);
+    size_t nb = (nels+B-1) / B;
     Array<int> bsize(nb);
-    for (size_t b = 0; b < nb; b++) bsize[b] = min(B, els.Size()-b*B);
+    for (size_t b = 0; b < nb; b++) bsize[b] = min(B, nels-b*B);
     blocks = Table<int>(bsize);
-    for (size_t i = 0; i < els.Size(); i++)
-      blocks[i/B][i%B] = els[index[i]];
+    for (size_t i = 0; i < nels; i++)
+      blocks[i/B][i%B] = els[i];
+    tsort.Stop();
 
+    // dofs of each block, sorted and unique
+    tdofs.Start();
+    Array<Array<int>> bdofs(nb);
+    ParallelForRange (nb, [&] (IntRange r)
+      {
+        Array<DofId> dofs;
+        for (size_t b : r)
+          {
+            Array<int> & bd = bdofs[b];
+            for (int el : blocks[b])
+              {
+                fes.GetDofNrs(ElementId(vb, el), dofs);
+                for (auto d : dofs)
+                  if (IsRegularDof(d) && !fes.IsAtomicDof(d)) bd.Append(d);
+              }
+            QuickSort (bd);
+            size_t n = 0;
+            for (size_t i = 0; i < bd.Size(); i++)
+              if (n == 0 || bd[i] != bd[n-1]) bd[n++] = bd[i];
+            bd.SetSize(n);
+          }
+      });
+    tdofs.Stop();
+
+    tgreedy.Start();
     Array<int> bcol(nb);
     bcol = -1;
     Array<uint64_t> mask(fes.GetNDof());
-    Array<DofId> dofs;
     size_t found = 0;
     int basecol = 0, maxcolor = -1;
     while (found < nb)
@@ -672,20 +721,12 @@ lot of new non-zero entries in the matrix!\n" << endl;
         for (size_t b = 0; b < nb; b++)
           {
             if (bcol[b] >= 0) continue;
-            auto block_dofs = [&] (auto func)
-            {
-              for (int el : blocks[b])
-                {
-                  fes.GetDofNrs(ElementId(vb, el), dofs);
-                  for (auto d : dofs)
-                    if (IsRegularDof(d) && !fes.IsAtomicDof(d)) func(d);
-                }
-            };
             uint64_t check = 0;
-            block_dofs ([&] (DofId d) { check |= mask[d]; });
+            for (int d : bdofs[b]) check |= mask[d];
             if (check == ~uint64_t(0)) continue;
             int bit = std::countr_zero(~check);
-            block_dofs ([&] (DofId d) { mask[d] |= uint64_t(1) << bit; });
+            uint64_t bitmask = uint64_t(1) << bit;
+            for (int d : bdofs[b]) mask[d] |= bitmask;
             bcol[b] = basecol + bit;
             maxcolor = max(maxcolor, bcol[b]);
             found++;
@@ -700,6 +741,46 @@ lot of new non-zero entries in the matrix!\n" << endl;
     cntcol = 0;
     for (size_t b = 0; b < nb; b++)
       coloring[bcol[b]][cntcol[bcol[b]]++] = b;
+    tgreedy.Stop();
+  }
+
+
+  void FESpace :: BuildElementBlocks (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) != BLOCKS_PENDING) return;
+    lock_guard<mutex> guard(block_mutex);
+    if (block_state[vb].load(std::memory_order_relaxed) != BLOCKS_PENDING) return;
+    // the blocks are built from the current mesh and the dof tables of the last Update
+    CheckUpToDate();
+    BuildBlockColoring (*this, *ma, vb, element_blocks[vb], block_coloring[vb]);
+    block_state[vb].store(BLOCKS_BUILT, std::memory_order_release);
+  }
+
+  const Table<int> & FESpace :: ElementBlocks (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) == BLOCKS_NONE) return element_blocks[vb];
+    if (low_order_space) return low_order_space->ElementBlocks(vb);   // as element_coloring
+    BuildElementBlocks (vb);
+    return element_blocks[vb];
+  }
+
+  const Table<int> & FESpace :: BlockColoring (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) == BLOCKS_NONE) return block_coloring[vb];
+    if (low_order_space) return low_order_space->BlockColoring(vb);
+    BuildElementBlocks (vb);
+    return block_coloring[vb];
+  }
+
+  void FESpace :: ClearElementBlocks ()
+  {
+    lock_guard<mutex> guard(block_mutex);
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      {
+        element_blocks[vb] = Table<int>();
+        block_coloring[vb] = Table<int>();
+        block_state[vb] = BLOCKS_NONE;
+      }
   }
 
 
@@ -728,8 +809,6 @@ lot of new non-zero entries in the matrix!\n" << endl;
       {
 	for(auto vb : {VOL, BND, BBND, BBBND})
 	  element_coloring[vb] = Table<int>(low_order_space->element_coloring[vb]);
-        element_blocks[VOL] = Table<int>(low_order_space->element_blocks[VOL]);
-        block_coloring[VOL] = Table<int>(low_order_space->block_coloring[VOL]);
       }
     else
       {
@@ -938,8 +1017,10 @@ lot of new non-zero entries in the matrix!\n" << endl;
           *testout << "needed " << maxcolor+1 << " colors" 
                    << " for " << ((vb == VOL) ? "vol" : "bnd") << endl;
       }
-      BuildBlockColoring (*this, *ma, VOL, element_blocks[VOL], block_coloring[VOL]);
       }
+    // element blocks of the volume elements: built on first use (ElementBlocks / BlockColoring)
+    ClearElementBlocks();
+    block_state[VOL] = BLOCKS_PENDING;
     // invalidate facet_coloring
     facet_coloring = Table<int>();
        

@@ -234,9 +234,17 @@ ANY                  1 1 1 1 | 15
     Array<int> directelementclusters;
 
     
-    Table<int> element_coloring[4]; 
-    // locality-preserving: blocks of elements sorted by min vertex, blocks colored
-    Table<int> element_blocks[4], block_coloring[4];
+    Table<int> element_coloring[4];
+    // locality-preserving: blocks of elements sorted by min vertex, blocks colored.
+    // Built on first use (ElementBlocks / BlockColoring), not in FinalizeUpdate:
+    // a space that is never assembled (e.g. an autoupdate space under mesh.Refine) never pays for it.
+    mutable Table<int> element_blocks[4], block_coloring[4];
+    enum { BLOCKS_NONE = 0, BLOCKS_PENDING = 1, BLOCKS_BUILT = 2 };
+    mutable std::atomic<int> block_state[4] = { BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE };
+    mutable std::mutex block_mutex;
+    void BuildElementBlocks (VorB vb) const;
+    /// no element blocks: IterateElements uses element_coloring (for elements that are not mesh elements)
+    void ClearElementBlocks ();
     Table<int> facet_coloring;  // elements on facet in own colors (DG)
     Array<COUPLING_TYPE> ctofdof;
 
@@ -303,8 +311,9 @@ ANY                  1 1 1 1 | 15
 
     const Table<int> & ElementColoring(VorB vb = VOL) const 
     { return element_coloring[vb]; }
-    const Table<int> & ElementBlocks(VorB vb = VOL) const { return element_blocks[vb]; }
-    const Table<int> & BlockColoring(VorB vb = VOL) const { return block_coloring[vb]; }
+    /// blocks of elements and their coloring, built on the first call after FinalizeUpdate
+    const Table<int> & ElementBlocks(VorB vb = VOL) const;
+    const Table<int> & BlockColoring(VorB vb = VOL) const;
 
     const Table<int> & FacetColoring() const;
     
