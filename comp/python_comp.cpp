@@ -340,6 +340,17 @@ namespace
   };
 }
 
+// static-condensation operators of a BilinearForm for Python: with condense=True and keep_internal=False
+// they are not stored; say so instead of returning None (which only fails later as a type error)
+static shared_ptr<BaseMatrix> CondensationOperator (const BilinearForm & bf, shared_ptr<BaseMatrix> op,
+                                                   const char * name)
+{
+  if (!op && bf.UsesEliminateInternal() && !bf.UsesKeepInternal())
+    throw py::value_error (string("BilinearForm.") + name + " is not stored with keep_internal=False; use "
+                           "keep_internal=True, or ComputeInternal(u, f) to recover the interior dofs");
+  return op;
+}
+
 void NGS_DLL_HEADER ExportNgcomp(py::module &m)
 {
 
@@ -3430,7 +3441,9 @@ space : ngsolve.FESpace
                      "  deprecated for static condensation, replaced by 'condense'\n",
                      py::arg("keep_internal") = "bool = True\n"
                      "  store harmonic extension and inner inverse matrix from static condensation\n"
-                     "  set to False to save memory, and recompute local matrices on demand\n",
+                     "  set to False to save memory: harmonic_extension, harmonic_extension_trans and\n"
+                     "  inner_solve are then not available, ComputeInternal(u, f) recomputes the local\n"
+                     "  matrices to recover the interior dofs\n",
                      py::arg("store_inner") = "bool = False\n"
                      "  store inner element matrix (of static condensation)\n",
                      py::arg("eliminate_hidden") = "bool = False\n"
@@ -3781,17 +3794,17 @@ gf : ngsolve.comp.GridFunction
     
     .def_property_readonly("harmonic_extension", [](BF & self)
                    {
-                     return self.GetHarmonicExtension();
-                   }, "harmonic_extension used for static condensaition"
+                     return CondensationOperator(self, self.GetHarmonicExtension(), "harmonic_extension");
+                   }, "harmonic_extension used for static condensation"
                   )
     .def_property_readonly("harmonic_extension_trans", [](BF & self)
                    {
-                     return self.GetHarmonicExtensionTrans();
+                     return CondensationOperator(self, self.GetHarmonicExtensionTrans(), "harmonic_extension_trans");
                    }, "harmonic_extension_trans used for static condensation"
                   )
     .def_property_readonly("inner_solve", [](BF & self)
                    {
-                     return self.GetInnerSolve();
+                     return CondensationOperator(self, self.GetInnerSolve(), "inner_solve");
                    }, "inner_solve used for static condensation"
                   )
     .def_property_readonly("inner_matrix", [](BF & self)
