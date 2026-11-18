@@ -35,7 +35,6 @@ Every result is a JSON in `results/` with wall time, peak memory, machine, threa
 | test_solvers | 3 of 6 fail | feature: GPLHR |
 | test_tendexlines | error | feature: TendexLines |
 | netgen test_split_alfeld | 1 of 3 fail | `ngmesh.SplitAlfeld()` puts the 3D vertex outside the tet (inverted elements, volume 2 on the unit cube) |
-| test_inverse_temporary | passes | the crash needs MKL Pardiso (the Linux workstation); not reproducible on the Mac |
 | test_multivector_orthogonalize | 30 of 64 fail | `MultiVector.Orthogonalize()` without `ipmat` not orthonormal from 4 vectors on |
 | test_real_operator_complex_vector | 1 of 6 fail | a real BDDC applied to a complex vector raises (matrix, Cholesky, UMFPACK, Jacobi already work on master) |
 
@@ -107,7 +106,7 @@ Notes:
 ## Does each change apply to today's master?
 
 Cherry-pick of the original commits onto 6e701b568 (2026-11-09):
-applies cleanly: Other(bnd=g), Inverse keep_alive, IRSpace split rules, ZeroCF key, periodic facets, DeviceCG SafeDiv,
+applies cleanly: Other(bnd=g), IRSpace split rules, ZeroCF key, periodic facets, DeviceCG SafeDiv,
 L2 prolongation on refined meshes, GPLHR, local H1 prolongation, HCurlCurl prolongation, HDiv 2D prolongation,
 AdjMatrix, 1D refinement; netgen: SplitAlfeld, parallel field lines, Refine cluster skip, 1D bisection.
 Needs a small rebase: SIMD edge forms (upstream reworked `intrule.cpp` on 2026-11-03), real operators on complex
@@ -269,3 +268,8 @@ unit cube, nested refinement, 8 threads, Mac M1 Max; minimum over 4 processes ×
   (constant-D path), sparse apply 7.3 → 7.2 ms; Eigh 400 and SVD 2000×300 unchanged. Process wall 9.3 → 8.7 s.
 - `tests_ab.py` (test files of the new tree): new passes all; old fails `test_bla_dense_linalg.py` (3, the Accelerate
   SVD fix) and segfaults in upstream's `test_fuzz_la.py`.
+
+**Inverse keep_alive withdrawn (2026-11-18).** The fork's `py::keep_alive` on `BaseMatrix.Inverse` (c07ffbefc) is
+reverted: upstream now raises "the matrix does not exist anymore" instead of crashing when the matrix of a sparse
+factorization is gone (`test_fuzz_la.py::test_inverse_update_after_matrix_died`), and the keep_alive contradicted
+that test. `test_inverse_temporary.py` went with it.

@@ -17,7 +17,7 @@ NGS = ROOT / "tests" / "pytest"
 NG = ROOT / "external_dependencies" / "netgen" / "tests" / "pytest"
 FILES = [(NGS, f) for f in [
     "test_edgefacetangential_simd.py", "test_tangential_simd_bbnd.py", "test_other_bnd_assembled.py",
-    "test_inverse_temporary.py", "test_irspace_set.py", "test_equivalence_keys.py", "test_periodic.py",
+    "test_irspace_set.py", "test_equivalence_keys.py", "test_periodic.py",
     "test_device_krylov.py", "test_l2prolongation_refined.py", "test_localhoprolongation.py",
     "test_hcurlcurl_prolongation.py", "test_hcurlcurl_prolongation_trig.py", "test_refine1d.py",
     "test_solvers.py", "test_tendexlines.py", "test_multivector_orthogonalize.py",
