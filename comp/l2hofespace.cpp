@@ -159,7 +159,7 @@ namespace ngcomp
     ///
     virtual void Update (const FESpace & fes) override
     {
-      ;
+      Prolongation::Update (fes);
     }
 
     ///
@@ -437,8 +437,9 @@ namespace ngcomp
     virtual ~L2HoProlongationTrig()
     { ; }
     ///
-    virtual void Update (const FESpace & /* fes */) override
+    virtual void Update (const FESpace & fes_) override
     {
+      Prolongation::Update (fes_);
       size_t oldne = trig_creation_class.Size();
       size_t ne = ma->GetDimension() == 3 ? ma->GetNSE() : ma->GetNE();
       cout << IM(3) << "update prol, level = " << ma->GetNLevels() <<  ", ne = " << ne << endl;
@@ -730,8 +731,9 @@ namespace ngcomp
     virtual ~L2HoProlongationTet()
     { ; }
     ///
-    virtual void Update (const FESpace & /* fes */) override
+    virtual void Update (const FESpace & fes_) override
     {
+      Prolongation::Update (fes_);
       size_t oldne = tet_creation_class.Size();
       size_t ne = ma->GetNE();
       cout << IM(3) << "update prol, level = " << ma->GetNLevels() <<  ", ne = " << ne << endl;
@@ -4655,8 +4657,9 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
     ///
     virtual ~VectorL2HoProlongationTrig() { }
     ///
-    virtual void Update (const FESpace & /* fes */) override
+    virtual void Update (const FESpace & fes_) override
     {
+      Prolongation::Update (fes_);
       size_t oldne = trig_creation_class.Size();
       size_t ne = ma->GetNE();
       cout << IM(3) << "update prol, level = " << ma->GetNLevels() <<  ", ne = " << ne << endl;
@@ -5053,8 +5056,9 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
     ///
     virtual ~VectorL2HoProlongationTet() { }
     ///
-    virtual void Update (const FESpace & /* fes */) override
+    virtual void Update (const FESpace & fes_) override
     {
+      Prolongation::Update (fes_);
       size_t oldne = tet_creation_class.Size();
       size_t ne = ma->GetNE();
       cout << IM(3) << "update prol, level = " << ma->GetNLevels() <<  ", ne = " << ne << endl;
@@ -7004,6 +7008,7 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
 
     virtual void Update (const FESpace & cfes) override
     {
+      Prolongation::Update (cfes);
       FESpace & afes = const_cast<FESpace&>(cfes);
       fesL2->Update();
       fesL2->FinalizeUpdate();

@@ -27,7 +27,9 @@ namespace ngmg
 
   void Prolongation :: Update (const FESpace & fes)
   {
-    if (leveldofs.Size() < fes.GetMeshAccess()->GetNLevels())
+    // one entry per mesh level, so that LevelDofs(level) uses the mesh level numbering also
+    // for a space created on an already refined mesh (levels before it get its first size)
+    while (leveldofs.Size() < fes.GetMeshAccess()->GetNLevels())
       leveldofs.Append (DofRange(fes.GetNDof(), fes.GetParallelDofs()));
   }
 
@@ -499,7 +501,7 @@ namespace ngmg
 
   void ElementProlongation ::Update (const FESpace & fes) 
   {
-    ;
+    Prolongation::Update (fes);
   }
   
   shared_ptr<SparseMatrix< double >> ElementProlongation ::

@@ -431,6 +431,7 @@ namespace ngcomp
 
     virtual void Update (const FESpace & bfes) override
     {
+      Prolongation::Update (bfes);
       auto & fes = dynamic_cast<const FacetFESpace&> (bfes);
       
       size_t oldnfacet = prol_class.Size();
@@ -555,6 +556,7 @@ namespace ngcomp
 
     virtual void Update (const FESpace & bfes) override
     {
+      Prolongation::Update (bfes);
       auto & fes = dynamic_cast<const FacetFESpace&> (bfes);
       
       size_t oldnfacet = prol_class.Size();

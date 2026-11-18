@@ -260,6 +260,7 @@ namespace ngcomp
 
     virtual void Update (const FESpace & afes) override
     {
+      Prolongation::Update (afes);
       fes = dynamic_pointer_cast<FESpace>(const_cast<FESpace*>(&afes)->shared_from_this());
       fesL2->Update();
       fesL2->FinalizeUpdate();
