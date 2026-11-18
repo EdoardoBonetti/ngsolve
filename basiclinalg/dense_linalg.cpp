@@ -8,6 +8,11 @@
 #include <bla.hpp>
 #include "dense_linalg.hpp"
 
+#if defined(LAPACK) && defined(__APPLE__) && !defined(MKL_ILP64)
+#include <dlfcn.h>
+#define NGS_ACCELERATE_NEWLAPACK
+#endif
+
 namespace ngbla
 {
 #ifdef LAPACK
@@ -16,6 +21,33 @@ namespace ngbla
   {
     inline integer WorkSize (double w) { return max (integer(1), integer(w)); }
     inline integer WorkSize (Complex w) { return max (integer(1), integer(w.real())); }
+
+    /*
+      Apple's Accelerate contains two LAPACKs: the legacy one (LAPACK 3.2.1, symbols dgesdd_, ...), which
+      NGSolve links against, and a current one (macOS 13.3 and later, symbols dgesdd$NEWLAPACK, ...), which
+      numpy uses. The legacy ?gesdd returns negative and NaN singular values, with info = 0, on some
+      rank-deficient matrices (e.g. 0/±1 incidence-like matrices of size ~1000 x 4000). Use the current
+      routine when Accelerate provides it (looked up at run time, so neither the link line nor the
+      deployment target changes), else the linked one.
+    */
+    template <typename F>
+    F * PreferNewLapack ([[maybe_unused]] const char * name, F * linked)
+    {
+#ifdef NGS_ACCELERATE_NEWLAPACK
+      if (void * f = dlsym (RTLD_DEFAULT, name))
+        return reinterpret_cast<F*> (f);
+#endif
+      return linked;
+    }
+
+    // singular values as LAPACK promises them: finite, >= 0, non-increasing
+    bool ValidSingularValues (FlatVector<double> s)
+    {
+      for (size_t i = 0; i < s.Size(); i++)
+        if (!std::isfinite (s[i]) || s[i] < 0 || (i > 0 && s[i] > s[i-1]))
+          return false;
+      return true;
+    }
 
     void CheckInfo (integer info, const string & routine, const string & failure)
     {
@@ -146,6 +178,9 @@ namespace ngbla
         return;
       }
 
+    static auto dgesdd = PreferNewLapack ("dgesdd$NEWLAPACK", &dgesdd_);
+    static auto zgesdd = PreferNewLapack ("zgesdd$NEWLAPACK", &zgesdd_);
+
     ColMat<T> A(m, n), U(m, ucols), VT(vhrows, n);
     A = a;
     char jobz = full ? 'A' : 'S';
@@ -154,23 +189,53 @@ namespace ngbla
     T work0 = 0;
     if constexpr (is_same<T, double>::value)
       {
-        dgesdd_ (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
-                 &work0, &lwork, iwork.Data(), &info);
+        dgesdd (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                &work0, &lwork, iwork.Data(), &info);
         lwork = WorkSize(work0);
         Array<double> work(lwork);
-        dgesdd_ (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
-                 work.Data(), &lwork, iwork.Data(), &info);
+        dgesdd (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                work.Data(), &lwork, iwork.Data(), &info);
       }
     else
       {
         integer lrwork = k * max (5*k+7, 2*max(m,n)+2*k+1);
         Array<double> rwork(lrwork);
-        zgesdd_ (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
-                 &work0, &lwork, rwork.Data(), iwork.Data(), &info);
+        zgesdd (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                &work0, &lwork, rwork.Data(), iwork.Data(), &info);
         lwork = WorkSize(work0);
         Array<Complex> work(lwork);
-        zgesdd_ (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
-                 work.Data(), &lwork, rwork.Data(), iwork.Data(), &info);
+        zgesdd (&jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                work.Data(), &lwork, rwork.Data(), iwork.Data(), &info);
+      }
+
+    // ?gesdd failed, loudly (info > 0) or silently (invalid singular values, as the legacy
+    // Accelerate routine does): recompute with the QR-iteration driver ?gesvd
+    if (info > 0 || (info == 0 && !ValidSingularValues (s)))
+      {
+        A = a;
+        lwork = -1;
+        if constexpr (is_same<T, double>::value)
+          {
+            dgesvd_ (&jobz, &jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                     &work0, &lwork, &info);
+            lwork = WorkSize(work0);
+            Array<double> work(lwork);
+            dgesvd_ (&jobz, &jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                     work.Data(), &lwork, &info);
+          }
+        else
+          {
+            Array<double> rwork(5*k);
+            zgesvd_ (&jobz, &jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                     &work0, &lwork, rwork.Data(), &info);
+            lwork = WorkSize(work0);
+            Array<Complex> work(lwork);
+            zgesvd_ (&jobz, &jobz, &m, &n, A.Data(), &lda, s.Data(), U.Data(), &ldu, VT.Data(), &ldvt,
+                     work.Data(), &lwork, rwork.Data(), &info);
+          }
+        CheckInfo (info, "DenseSVD", "the SVD did not converge");
+        if (!ValidSingularValues (s))
+          throw Exception ("DenseSVD: LAPACK returned negative, non-finite or unsorted singular values");
       }
     CheckInfo (info, "DenseSVD", "the SVD did not converge");
     u = U;
