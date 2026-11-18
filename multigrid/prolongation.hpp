@@ -34,7 +34,7 @@ namespace ngmg
   
     ///
     virtual void Update (const FESpace & fes);
-    virtual size_t GetNDofLevel (int level) { throw Exception("Prolongation::GetNDofLevel not overloaded"); }
+    virtual size_t GetNDofLevel (int level) { return LevelDofs(level).Size(); }
     DofRange LevelDofs (int level) const;
 
     ///

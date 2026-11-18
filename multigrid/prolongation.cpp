@@ -819,6 +819,7 @@ namespace ngmg
 
   void CompoundProlongation :: Update (const FESpace & fespace)
   {
+    Prolongation::Update (fespace);
     auto & cfes = dynamic_cast<const CompoundFESpace&> (fespace);
     for (int i = 0; i < prols.Size(); i++)
       if (prols[i])
@@ -1010,6 +1011,7 @@ namespace ngmg
   
   void HarmonicProlongation :: Update (const FESpace & fes)
   {
+    Prolongation::Update (fes);
     baseprol->Update(fes);
     auto ma = fes.GetMeshAccess();
 
