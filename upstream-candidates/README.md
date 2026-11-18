@@ -256,3 +256,16 @@ Test: `tests/pytest/test_occ_deep_bisection.py` (OCC 2×2 checkerboard, bisectio
 assemble with the multigrid preconditioner at every step). Before: fails at depth 53 (1 297 dofs, 0.3 s). After: passes
 to depth 85, 1.1 s. Mac, dev build 6.2.2608-457.
 Possible follow-up (not done): a degenerate-element / NaN check in `Assemble` naming the element.
+
+## Stack update 2026-11-18: old fork build against the merged one (`bench_stack_ab.py`, `ab_stack.sh`)
+Old = 6.2.2608-457-g8066f9df1 (`install-dev`, the fork before the merge), new = 6.2.2608-525-g800993af9 (upstream
+d759c94ee merged, plus fix-bla-svd-accelerate, feature-btdtb-constd, fix-prolongation-leveldofs). −Δu+u=1, H1 order 2,
+unit cube, nested refinement, 8 threads, Mac M1 Max; minimum over 4 processes × 5 repetitions
+(`results/stack_ab_summary.txt`, `python3 compare_stack_ab.py` for the round-off check).
+- Same numbers: solution of the multigrid-CG solve, block Gauss-Seidel with `patches`, matrix-free apply, Eigh, SVD
+  agree to ≤ 1.4e-14 relative at every size (2.8e3 … 1.17e6 dofs); CG iterations identical (10, 13, 14, 16).
+- Times at 1.17e6 dofs (old → new): assembly 0.24 → 0.24 s (focused rerun, 3×15 repetitions; the ×1.2 of the
+  first pass was noise), MG-CG 2.16 → 2.03 s, Smooth with patches 0.087 → 0.085 s, matrix-free apply 0.140 → 0.083 s
+  (constant-D path), sparse apply 7.3 → 7.2 ms; Eigh 400 and SVD 2000×300 unchanged. Process wall 9.3 → 8.7 s.
+- `tests_ab.py` (test files of the new tree): new passes all; old fails `test_bla_dense_linalg.py` (3, the Accelerate
+  SVD fix) and segfaults in upstream's `test_fuzz_la.py`.
