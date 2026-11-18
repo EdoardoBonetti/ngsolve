@@ -234,9 +234,23 @@ ANY                  1 1 1 1 | 15
     Array<int> directelementclusters;
 
     
-    Table<int> element_coloring[4]; 
-    // locality-preserving: blocks of elements sorted by min vertex, blocks colored
-    Table<int> element_blocks[4], block_coloring[4];
+    // element colorings, built on first use (ElementColoring), not in FinalizeUpdate
+    mutable Table<int> element_coloring[4];
+    mutable std::atomic<int> coloring_state[4] = { 0, 0, 0, 0 };   // BLOCKS_NONE / _PENDING / _BUILT
+    mutable std::mutex coloring_mutex;
+    void BuildElementColoring (VorB vb) const;
+    /// set the element coloring explicitly (for elements that are not mesh elements)
+    void SetElementColoring (VorB vb, Table<int> && coloring);
+    // locality-preserving: blocks of elements sorted by min vertex, blocks colored.
+    // Built on first use (ElementBlocks / BlockColoring), not in FinalizeUpdate:
+    // a space that is never assembled (e.g. an autoupdate space under mesh.Refine) never pays for it.
+    mutable Table<int> element_blocks[4], block_coloring[4];
+    enum { BLOCKS_NONE = 0, BLOCKS_PENDING = 1, BLOCKS_BUILT = 2 };
+    mutable std::atomic<int> block_state[4] = { BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE };
+    mutable std::mutex block_mutex;
+    void BuildElementBlocks (VorB vb) const;
+    /// no element blocks: IterateElements uses element_coloring (for elements that are not mesh elements)
+    void ClearElementBlocks ();
     Table<int> facet_coloring;  // elements on facet in own colors (DG)
     Array<COUPLING_TYPE> ctofdof;
 
@@ -301,10 +315,11 @@ ANY                  1 1 1 1 | 15
     /// throws if the mesh was refined after the last update
     void CheckUpToDate() const;
 
-    const Table<int> & ElementColoring(VorB vb = VOL) const 
-    { return element_coloring[vb]; }
-    const Table<int> & ElementBlocks(VorB vb = VOL) const { return element_blocks[vb]; }
-    const Table<int> & BlockColoring(VorB vb = VOL) const { return block_coloring[vb]; }
+    /// element coloring (elements of one color share no dof), built on the first call after FinalizeUpdate
+    const Table<int> & ElementColoring(VorB vb = VOL) const;
+    /// blocks of elements and their coloring, built on the first call after FinalizeUpdate
+    const Table<int> & ElementBlocks(VorB vb = VOL) const;
+    const Table<int> & BlockColoring(VorB vb = VOL) const;
 
     const Table<int> & FacetColoring() const;
     

@@ -632,38 +632,87 @@ lot of new non-zero entries in the matrix!\n" << endl;
   }
 
 
-  // blocks of B elements sorted by smallest vertex number, greedy coloring of blocks
+  // blocks of B elements sorted by smallest vertex number, greedy coloring of blocks.
+  // The sort is a counting sort by vertex, the dofs of each block are gathered in parallel
+  // (one GetDofNrs per element), the greedy coloring then runs over flat arrays only.
   static void BuildBlockColoring (const FESpace & fes, const MeshAccess & ma, VorB vb,
                                   Table<int> & blocks, Table<int> & coloring)
   {
     static Timer t("FESpace - block coloring"); RegionTimer reg(t);
-    Array<int> els, key;
-    for (size_t nr = 0; nr < ma.GetNE(vb); nr++)
+    static Timer tsort("FESpace - block coloring, sort");
+    static Timer tdofs("FESpace - block coloring, block dofs");
+    static Timer tgreedy("FESpace - block coloring, greedy");
+
+    tsort.Start();
+    size_t ne = ma.GetNE(vb);
+    size_t nv = ma.GetNV();
+    Array<int> key(ne);    // smallest vertex number, -1 where the space is not defined
+    ParallelForRange (ne, [&] (IntRange r)
       {
-        ElementId ei(vb, nr);
-        if (!fes.DefinedOn(ei)) continue;
-        int minv = numeric_limits<int>::max();
-        for (auto v : ma.GetElVertices(ei)) minv = min(minv, int(v));
-        els.Append(nr);
-        key.Append(minv);
-      }
-    Array<int> index(els.Size());
-    for (int i = 0; i < index.Size(); i++) index[i] = i;
-    QuickSortI (key, index);
+        for (size_t nr : r)
+          {
+            ElementId ei(vb, nr);
+            if (!fes.DefinedOn(ei)) { key[nr] = -1; continue; }
+            int minv = numeric_limits<int>::max();
+            for (auto v : ma.GetElVertices(ei)) minv = min(minv, int(v));
+            key[nr] = minv;
+          }
+      });
+    // stable counting sort by key
+    Array<size_t> first(nv+1);
+    first = 0;
+    for (int k : key)
+      if (k >= 0)
+        {
+          if (size_t(k) >= nv)
+            throw Exception ("FESpace block coloring: element vertex number "+ToString(k)
+                             +" >= number of vertices "+ToString(nv));
+          first[k+1]++;
+        }
+    for (size_t i = 0; i < nv; i++) first[i+1] += first[i];
+    size_t nels = first[nv];
+    Array<int> els(nels);
+    for (size_t nr = 0; nr < ne; nr++)
+      if (key[nr] >= 0) els[first[key[nr]]++] = nr;
 
     // smaller blocks on small meshes, to keep threads busy
-    size_t B = clamp<size_t> (els.Size() / (64*max(1, TaskManager::GetMaxThreads())), 16, 256);
-    size_t nb = (els.Size()+B-1) / B;
+    size_t B = clamp<size_t> (nels / (64*max(1, TaskManager::GetMaxThreads())), 16, 256);
+    size_t nb = (nels+B-1) / B;
     Array<int> bsize(nb);
-    for (size_t b = 0; b < nb; b++) bsize[b] = min(B, els.Size()-b*B);
+    for (size_t b = 0; b < nb; b++) bsize[b] = min(B, nels-b*B);
     blocks = Table<int>(bsize);
-    for (size_t i = 0; i < els.Size(); i++)
-      blocks[i/B][i%B] = els[index[i]];
+    for (size_t i = 0; i < nels; i++)
+      blocks[i/B][i%B] = els[i];
+    tsort.Stop();
 
+    // dofs of each block, sorted and unique
+    tdofs.Start();
+    Array<Array<int>> bdofs(nb);
+    ParallelForRange (nb, [&] (IntRange r)
+      {
+        Array<DofId> dofs;
+        for (size_t b : r)
+          {
+            Array<int> & bd = bdofs[b];
+            for (int el : blocks[b])
+              {
+                fes.GetDofNrs(ElementId(vb, el), dofs);
+                for (auto d : dofs)
+                  if (IsRegularDof(d) && !fes.IsAtomicDof(d)) bd.Append(d);
+              }
+            QuickSort (bd);
+            size_t n = 0;
+            for (size_t i = 0; i < bd.Size(); i++)
+              if (n == 0 || bd[i] != bd[n-1]) bd[n++] = bd[i];
+            bd.SetSize(n);
+          }
+      });
+    tdofs.Stop();
+
+    tgreedy.Start();
     Array<int> bcol(nb);
     bcol = -1;
     Array<uint64_t> mask(fes.GetNDof());
-    Array<DofId> dofs;
     size_t found = 0;
     int basecol = 0, maxcolor = -1;
     while (found < nb)
@@ -672,20 +721,12 @@ lot of new non-zero entries in the matrix!\n" << endl;
         for (size_t b = 0; b < nb; b++)
           {
             if (bcol[b] >= 0) continue;
-            auto block_dofs = [&] (auto func)
-            {
-              for (int el : blocks[b])
-                {
-                  fes.GetDofNrs(ElementId(vb, el), dofs);
-                  for (auto d : dofs)
-                    if (IsRegularDof(d) && !fes.IsAtomicDof(d)) func(d);
-                }
-            };
             uint64_t check = 0;
-            block_dofs ([&] (DofId d) { check |= mask[d]; });
+            for (int d : bdofs[b]) check |= mask[d];
             if (check == ~uint64_t(0)) continue;
             int bit = std::countr_zero(~check);
-            block_dofs ([&] (DofId d) { mask[d] |= uint64_t(1) << bit; });
+            uint64_t bitmask = uint64_t(1) << bit;
+            for (int d : bdofs[b]) mask[d] |= bitmask;
             bcol[b] = basecol + bit;
             maxcolor = max(maxcolor, bcol[b]);
             found++;
@@ -700,6 +741,179 @@ lot of new non-zero entries in the matrix!\n" << endl;
     cntcol = 0;
     for (size_t b = 0; b < nb; b++)
       coloring[bcol[b]][cntcol[bcol[b]]++] = b;
+    tgreedy.Stop();
+  }
+
+
+  void FESpace :: BuildElementBlocks (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) != BLOCKS_PENDING) return;
+    lock_guard<mutex> guard(block_mutex);
+    if (block_state[vb].load(std::memory_order_relaxed) != BLOCKS_PENDING) return;
+    // the blocks are built from the current mesh and the dof tables of the last Update
+    CheckUpToDate();
+    BuildBlockColoring (*this, *ma, vb, element_blocks[vb], block_coloring[vb]);
+    block_state[vb].store(BLOCKS_BUILT, std::memory_order_release);
+  }
+
+  const Table<int> & FESpace :: ElementBlocks (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) == BLOCKS_NONE) return element_blocks[vb];
+    if (low_order_space) return low_order_space->ElementBlocks(vb);   // as element_coloring
+    BuildElementBlocks (vb);
+    return element_blocks[vb];
+  }
+
+  const Table<int> & FESpace :: BlockColoring (VorB vb) const
+  {
+    if (block_state[vb].load(std::memory_order_acquire) == BLOCKS_NONE) return block_coloring[vb];
+    if (low_order_space) return low_order_space->BlockColoring(vb);
+    BuildElementBlocks (vb);
+    return block_coloring[vb];
+  }
+
+  void FESpace :: ClearElementBlocks ()
+  {
+    lock_guard<mutex> guard(block_mutex);
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      {
+        element_blocks[vb] = Table<int>();
+        block_coloring[vb] = Table<int>();
+        block_state[vb] = BLOCKS_NONE;
+      }
+  }
+
+
+  void FESpace :: BuildElementColoring (VorB vb) const
+  {
+    if (coloring_state[vb].load(std::memory_order_acquire) != BLOCKS_PENDING) return;
+    lock_guard<mutex> guard(coloring_mutex);
+    if (coloring_state[vb].load(std::memory_order_relaxed) != BLOCKS_PENDING) return;
+    static Timer t("FESpace - element coloring"); RegionTimer reg(t);
+    // the coloring is built from the current mesh and the dof tables of the last Update
+    CheckUpToDate();
+
+    Array<MyMutex> locks(GetNDof());
+    Array<int> col(ma->GetNE(vb));
+    col = -1;
+
+    int maxcolor = 0;
+    int basecol = 0;
+    Array<unsigned int> mask(GetNDof());
+
+    atomic<size_t> found(0);
+    size_t cnt = 0;
+    for (ElementId el : Elements(vb)) { cnt++; (void)el; } // no warning 
+
+    while (found < cnt)
+      {
+        ParallelForRange
+          (mask.Size(),
+           [&] (IntRange myrange) { mask[myrange] = 0; });
+
+        size_t ne = ma->GetNE(vb);
+
+        ParallelForRange
+          (ne, [&] (IntRange myrange)
+           {
+             Array<DofId> dofs;
+             size_t myfound = 0;
+             int mymax = 0;
+
+             for (size_t nr : myrange)
+               {
+                 ElementId el = { vb, nr };
+                 if (!DefinedOn(el)) continue;
+                 if (col[el.Nr()] >= 0) continue;
+
+                 unsigned check = 0;
+                 GetDofNrs(el, dofs);
+
+                 if (HasAtomicDofs())
+                   {
+                     for (int i = dofs.Size()-1; i >= 0; i--)
+                       if (!IsRegularDof(dofs[i]) || IsAtomicDof(dofs[i])) dofs.DeleteElement(i);
+                   }
+                 else
+                   for (int i = dofs.Size()-1; i >= 0; i--)
+                     if (!IsRegularDof(dofs[i])) dofs.DeleteElement(i);
+
+                 QuickSort (dofs);   // sort to avoid dead-locks
+                 // remove duplicates
+                 size_t prev = 0;
+                 for (size_t i = 1; i < dofs.Size(); i++)
+                   if (dofs[i] != dofs[prev])
+                     dofs[++prev] = dofs[i];
+                 if (dofs.Size() > 0)
+                   dofs.SetSize(prev+1);
+
+                 for (auto d : dofs)
+                   locks[d].lock();
+
+                 for (auto d : dofs)
+                   check |= mask[d];
+
+                 if (check != UINT_MAX) // 0xFFFFFFFF)
+                   {
+                     myfound++;
+                     unsigned checkbit = 1;
+                     int color = basecol;
+                     while (check & checkbit)
+                       {
+                         color++;
+                         checkbit *= 2;
+                       }
+
+                     col[el.Nr()] = color;
+                     mymax = max(mymax, color);
+
+                     for (auto d : dofs)
+                       mask[d] |= checkbit;
+                   }
+
+                 for (auto d : dofs)
+                   locks[d].unlock();
+               }
+             found += myfound;
+             AtomicMax (maxcolor, mymax);
+           });
+
+        basecol += 8*sizeof(unsigned int); // 32;
+      }
+
+    Array<int> cntcol(maxcolor+1);
+    cntcol = 0;
+
+    for (ElementId el : Elements(vb))
+      cntcol[col[el.Nr()]]++;
+
+    Table<int> & coloring = element_coloring[vb];
+    coloring = Table<int> (cntcol);
+
+    cntcol = 0;
+    for (ElementId el : Elements(vb))
+      coloring[col[el.Nr()]][cntcol[col[el.Nr()]]++] = el.Nr();
+
+    if (print)
+      *testout << "needed " << maxcolor+1 << " colors"
+               << " for " << ((vb == VOL) ? "vol" : "bnd") << endl;
+
+    coloring_state[vb].store(BLOCKS_BUILT, std::memory_order_release);
+  }
+
+  const Table<int> & FESpace :: ElementColoring (VorB vb) const
+  {
+    if (coloring_state[vb].load(std::memory_order_acquire) != BLOCKS_PENDING) return element_coloring[vb];
+    if (low_order_space) return low_order_space->ElementColoring(vb);
+    BuildElementColoring (vb);
+    return element_coloring[vb];
+  }
+
+  void FESpace :: SetElementColoring (VorB vb, Table<int> && coloring)
+  {
+    lock_guard<mutex> guard(coloring_mutex);
+    element_coloring[vb] = std::move(coloring);
+    coloring_state[vb] = BLOCKS_BUILT;
   }
 
 
@@ -724,222 +938,18 @@ lot of new non-zero entries in the matrix!\n" << endl;
     if (print)
       *testout << "coloring ... " << flush;
 
-    if (low_order_space)
-      {
-	for(auto vb : {VOL, BND, BBND, BBBND})
-	  element_coloring[vb] = Table<int>(low_order_space->element_coloring[vb]);
-        element_blocks[VOL] = Table<int>(low_order_space->element_blocks[VOL]);
-        block_coloring[VOL] = Table<int>(low_order_space->block_coloring[VOL]);
-      }
-    else
-      {
-        // tcolmutex.Start();
-      Array<MyMutex> locks(GetNDof());
-      // tcolmutex.Stop();
-      
+    // element colorings: built on first use (ElementColoring); with a low-order space, its colorings are used
+    {
+      lock_guard<mutex> guard(coloring_mutex);
       for (auto vb : { VOL, BND, BBND, BBBND })
-      {
-        /*
-        tcol.Start();
-        Array<int> col(ma->GetNE(vb));
-        col = -1;
-
-        int maxcolor = 0;
-        
-        int basecol = 0;
-        Array<unsigned int> mask(GetNDof());
-
-        size_t cnt = 0, found = 0;
-        for (ElementId el : Elements(vb)) { cnt++; (void)el; } // no warning 
-
-        do
-          {
-            mask = 0;
-
-            Array<DofId> dofs;
-            // for (auto el : Elements(vb))
-            for (auto el : ma->Elements(vb))
-              {
-                if (!DefinedOn(el)) continue;
-                if (col[el.Nr()] >= 0) continue;
-
-                unsigned check = 0;
-                GetDofNrs(el, dofs);
-                for (auto d : dofs) // el.GetDofs())
-                  if (d != -1) check |= mask[d];
-
-                if (check != UINT_MAX) // 0xFFFFFFFF)
-                  {
-                    found++;
-                    unsigned checkbit = 1;
-                    int color = basecol;
-                    while (check & checkbit)
-                      {
-                        color++;
-                        checkbit *= 2;
-                      }
-
-                    col[el.Nr()] = color;
-                    if (color > maxcolor) maxcolor = color;
-
-                    if (HasAtomicDofs())
-                      {
-                        for (auto d : dofs) // el.GetDofs())
-                          if (d != -1 && !IsAtomicDof(d)) mask[d] |= checkbit;
-                      }
-                    else
-                      {
-                        for (auto d : dofs) // el.GetDofs())
-                          if (d != -1) mask[d] |= checkbit;
-                      }
-                  }
-              }
-            
-            basecol += 8*sizeof(unsigned int); // 32;
-          }
-        while (found < cnt);
-
-        tcol.Stop();
-
-        Array<int> cntcol(maxcolor+1);
-        cntcol = 0;
-
-        for (ElementId el : Elements(vb))
-          cntcol[col[el.Nr()]]++;
-        
-        Table<int> & coloring = element_coloring[vb];
-        coloring = Table<int> (cntcol);
-
-	cntcol = 0;
-        for (ElementId el : Elements(vb))
-          coloring[col[el.Nr()]][cntcol[col[el.Nr()]]++] = el.Nr();
-        */
-
-
-
-        // tcol.Start();
-        Array<int> col(ma->GetNE(vb));
-        col = -1;
-
-        int maxcolor = 0;
-        
-        int basecol = 0;
-        Array<unsigned int> mask(GetNDof());
-
-        atomic<int> found(0);
-        size_t cnt = 0;
-        for (ElementId el : Elements(vb)) { cnt++; (void)el; } // no warning 
-
-        while (found < cnt)
-          {
-            // mask = 0   | tasks;
-
-            ParallelForRange
-              (mask.Size(),
-               [&] (IntRange myrange) { mask[myrange] = 0; });
-
-            size_t ne = ma->GetNE(vb);
-
-            ParallelForRange
-              (ne, [&] (IntRange myrange)
-               {
-                 Array<DofId> dofs;
-                 size_t myfound = 0;
-                 
-                 for (size_t nr : myrange)
-                   {
-                     ElementId el = { vb, nr };
-                     if (!DefinedOn(el)) continue;
-                     if (col[el.Nr()] >= 0) continue;
-                     
-                     unsigned check = 0;
-                     GetDofNrs(el, dofs);
-                     
-                     if (HasAtomicDofs())
-                       {
-                         for (int i = dofs.Size()-1; i >= 0; i--)
-                           if (!IsRegularDof(dofs[i]) || IsAtomicDof(dofs[i])) dofs.DeleteElement(i);
-                       }
-                     else
-                       for (int i = dofs.Size()-1; i >= 0; i--)
-                         if (!IsRegularDof(dofs[i])) dofs.DeleteElement(i);
-
-                     QuickSort (dofs);   // sort to avoid dead-locks
-                     // remove duplicates
-                     size_t prev = 0;
-                     for (size_t i = 1; i < dofs.Size(); i++)
-                       if (dofs[i] != dofs[prev])
-                         dofs[++prev] = dofs[i];
-                     if (dofs.Size() > 0)                         
-                       dofs.SetSize(prev+1);
-
-                     /*
-                     for (int i = 0; i+1 < dofs.Size(); )
-                       if (dofs[i] == dofs[i+1])
-                         {
-                           for (int j = i+1; j+1 < dofs.Size(); j++)
-                             dofs[j] = dofs[j+1];
-                           dofs.SetSize(dofs.Size()-1);
-                         }
-                       else
-                         i++;
-                     */
-                     
-                     
-                     for (auto d : dofs) 
-                       locks[d].lock();
-                     
-                     for (auto d : dofs) 
-                       check |= mask[d];
-                     
-                     if (check != UINT_MAX) // 0xFFFFFFFF)
-                       {
-                         myfound++;
-                         unsigned checkbit = 1;
-                         int color = basecol;
-                         while (check & checkbit)
-                           {
-                             color++;
-                             checkbit *= 2;
-                           }
-                         
-                         col[el.Nr()] = color;
-                         if (color > maxcolor) maxcolor = color;
-                         
-                         for (auto d : dofs) // el.GetDofs())
-                           mask[d] |= checkbit;
-                       }
-                     
-                     for (auto d : dofs) 
-                       locks[d].unlock();
-                   }
-                 found += myfound;
-               });
-                 
-            basecol += 8*sizeof(unsigned int); // 32;
-          }
-
-        // tcol.Stop();
-
-        Array<int> cntcol(maxcolor+1);
-        cntcol = 0;
-
-        for (ElementId el : Elements(vb))
-          cntcol[col[el.Nr()]]++;
-        
-        Table<int> & coloring = element_coloring[vb];
-        coloring = Table<int> (cntcol);
-
-	cntcol = 0;
-        for (ElementId el : Elements(vb))
-          coloring[col[el.Nr()]][cntcol[col[el.Nr()]]++] = el.Nr();
-        
-        if (print)
-          *testout << "needed " << maxcolor+1 << " colors" 
-                   << " for " << ((vb == VOL) ? "vol" : "bnd") << endl;
-      }
-      BuildBlockColoring (*this, *ma, VOL, element_blocks[VOL], block_coloring[VOL]);
-      }
+        {
+          element_coloring[vb] = Table<int>();
+          coloring_state[vb] = BLOCKS_PENDING;
+        }
+    }
+    // element blocks of the volume elements: built on first use (ElementBlocks / BlockColoring)
+    ClearElementBlocks();
+    block_state[VOL] = BLOCKS_PENDING;
     // invalidate facet_coloring
     facet_coloring = Table<int>();
        
@@ -2765,18 +2775,33 @@ lot of new non-zero entries in the matrix!\n" << endl;
 			LocalHeap & clh, 
 			const function<void(FESpace::Element,LocalHeap&)> & func)
   {
-    const Table<int> & element_coloring = fes.ElementColoring(vb);
-
     const Table<int> & blocks = fes.ElementBlocks(vb);
     const Table<int> & block_coloring = fes.BlockColoring(vb);
-    // estimated parallel time (in elements) of both colorings
-    size_t nt = TaskManager::GetNumThreads();
-    size_t tblocks = 0, tels = 0;
-    for (auto c : block_coloring)
-      if (c.Size()) tblocks += (c.Size()+nt-1)/nt * blocks[c[0]].Size();
-    for (auto c : element_coloring) tels += (c.Size()+nt-1)/nt;
-    // blocks gain locality, but lose parallelism on small meshes
-    bool use_blocks = blocks.Size() && (!GetTaskManager() || tblocks <= 1.5 * tels);
+    // blocks gain locality, but lose parallelism on small meshes:
+    // compare the estimated parallel times (in elements) of both colorings
+    bool use_blocks = false;
+    if (blocks.Size())
+      {
+        if (!GetTaskManager())
+          use_blocks = true;
+        else
+          {
+            size_t nt = TaskManager::GetNumThreads();
+            size_t tblocks = 0, nels = 0;
+            for (auto c : block_coloring)
+              if (c.Size()) tblocks += (c.Size()+nt-1)/nt * blocks[c[0]].Size();
+            for (auto b : blocks) nels += b.Size();
+            // any element coloring of the same elements takes >= nels/nt: decide without building it if possible
+            if (tblocks <= 1.5 * double(nels) / nt)
+              use_blocks = true;
+            else
+              {
+                size_t tels = 0;
+                for (auto c : fes.ElementColoring(vb)) tels += (c.Size()+nt-1)/nt;
+                use_blocks = tblocks <= 1.5 * tels;
+              }
+          }
+      }
     if (use_blocks)
       {
         auto do_block = [&] (int b, LocalHeap & lh)
@@ -2807,6 +2832,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
         return;
       }
 
+    const Table<int> & element_coloring = fes.ElementColoring(vb);
     if (auto *task_manager = GetTaskManager(); task_manager)
       {
         for (FlatArray<int> els_of_col : element_coloring)

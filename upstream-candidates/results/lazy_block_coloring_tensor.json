@@ -1,0 +1,128 @@
+{
+ "schema": "summary/1",
+ "name": "lazy_block_coloring_refine_tensor",
+ "purpose": "per-level mesh.Refine cost with autoupdate spaces: before, with lazy + parallel block colouring (lazy, lazy2), and with lazy element colouring on top (lazyel, lazyel2)",
+ "setup": "3D graded bisection hierarchy, 45 levels, 947364 tets and 164481 dofs at the end, ~25k tets changed per level; autoupdate H1 P1 (assembled every level, twice) + autoupdate L2 P0 (never assembled); fes.Update() once more per level; 8 threads",
+ "machine": "tensor",
+ "threads": 8,
+ "builds": {
+  "before": "6.2.2608-456-g20e64c748 (~/ngsuite/install)",
+  "after": "20e64c748 + 5d9af5ffd (~/ngsuite/install-lazy, 6.2.2608-458)",
+  "after_el": "20e64c748 + 5d9af5ffd + 3ed029ed4 (~/ngsuite/install-lazy, 6.2.2608-459)"
+ },
+ "runs": {
+  "before": {
+   "t_refine": 51.385,
+   "t_refine_netgen": 24.616,
+   "t_refine_topology": 18.383,
+   "t_refine_fes_signal": 26.766,
+   "t_refine_coloring": 19.743,
+   "t_fes_update": 4.403,
+   "t_full": 6.47,
+   "t_native": 3.41,
+   "coloring_whole_run": 22.842,
+   "coloring_sort": null,
+   "coloring_block_dofs": null,
+   "coloring_greedy": null,
+   "wall_s": 196.071,
+   "peak_gb": 1.095,
+   "load_avg": [
+    12.86,
+    12.55,
+    10.81
+   ],
+   "max_rel_diff": 1.2350375597559092e-15,
+   "ndof": 164481
+  },
+  "lazy": {
+   "t_refine": 33.068,
+   "t_refine_netgen": 26.194,
+   "t_refine_topology": 19.247,
+   "t_refine_fes_signal": 6.857,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 1.067,
+   "t_full": 7.642,
+   "t_native": 3.448,
+   "coloring_whole_run": 1.078,
+   "coloring_sort": 0.422,
+   "coloring_block_dofs": 0.609,
+   "coloring_greedy": 0.042,
+   "wall_s": 175.131,
+   "peak_gb": 1.23,
+   "load_avg": [
+    13.6,
+    12.23,
+    11.36
+   ],
+   "max_rel_diff": 1.282263495440376e-15,
+   "ndof": 164481,
+   "note": "first run of the new build: +95 s of JIT compilation (cold ngsjit cache) outside the timed run"
+  },
+  "lazy2": {
+   "t_refine": 29.778,
+   "t_refine_netgen": 23.441,
+   "t_refine_topology": 17.878,
+   "t_refine_fes_signal": 6.324,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 0.991,
+   "t_full": 7.036,
+   "t_native": 3.37,
+   "coloring_whole_run": 1.015,
+   "coloring_sort": 0.408,
+   "coloring_block_dofs": 0.567,
+   "coloring_greedy": 0.036,
+   "wall_s": 171.627,
+   "peak_gb": 1.085,
+   "load_avg": [
+    21.41,
+    19.36,
+    15.56
+   ],
+   "max_rel_diff": 1.2640982427444902e-15,
+   "ndof": 164481
+  },
+  "lazyel": {
+   "t_refine": 28.711,
+   "t_refine_netgen": 25.195,
+   "t_refine_topology": 19.022,
+   "t_refine_fes_signal": 3.5,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 0.322,
+   "t_full": 7.536,
+   "t_native": 3.357,
+   "coloring_whole_run": 1.057,
+   "wall_s": 169.949,
+   "peak_gb": 1.228,
+   "load_avg": [
+    18.8,
+    8.48,
+    4.19
+   ],
+   "max_rel_diff": 1.285718857868177e-15,
+   "ndof": 164481,
+   "note": "first run of this build: cold JIT cache outside the timed run (wrapper wall 267 s)"
+  },
+  "lazyel2": {
+   "t_refine": 28.422,
+   "t_refine_netgen": 25.001,
+   "t_refine_topology": 18.596,
+   "t_refine_fes_signal": 3.408,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 0.318,
+   "t_full": 7.376,
+   "t_native": 3.527,
+   "coloring_whole_run": 1.062,
+   "wall_s": 171.817,
+   "peak_gb": 1.12,
+   "load_avg": [
+    24.0,
+    16.04,
+    7.98
+   ],
+   "max_rel_diff": 1.2462101984778238e-15,
+   "ndof": 164481,
+   "element_coloring_whole_run": 0.0,
+   "note": "the 'FESpace - element coloring' timer was never registered: no element coloring was built in the run"
+  }
+ }
+}

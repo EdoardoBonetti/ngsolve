@@ -249,6 +249,55 @@ getrf+getrs on the row-major block (solve with 'T'), real case. HDG with 324 int
 per pass, identical solution. Related: `ngs-bug-keep-internal-operators` (harmonic_extension(_trans)/inner_solve
 segfault in this mode) is not fixed yet.
 
+## Lazy element colouring and lazy, parallel element-block colouring (2026-11-18; branch `feature-lazy-block-coloring`)
+`FESpace::FinalizeUpdate` built the locality-preserving element blocks and their greedy colouring
+(`BuildBlockColoring`, `comp/fespace.cpp`: serial `QuickSortI` + serial colouring that calls `GetDofNrs` twice per
+element and round) for every space on every update. Under `mesh.Refine()` every autoupdate space paid for it, also
+spaces that are never assembled, and `fes.Update()` after an autoupdate paid twice.
+Change: `ElementBlocks()` / `BlockColoring()` build the tables on first use after `FinalizeUpdate` (double-checked,
+per-space mutex; the build checks that the space is up to date with its mesh), `FinalizeUpdate` only invalidates them;
+spaces with a low-order space use its tables as before; TP spaces opt out with `ClearElementBlocks()`. The build itself:
+stable counting sort by smallest vertex, the deduplicated dofs of each block gathered in parallel (one `GetDofNrs` per
+element), the serial greedy then runs over flat arrays and gives the same colours for the same block order.
+Second commit (3ed029ed4): the element colourings of VOL/BND/BBND/BBBND, which `FinalizeUpdate` also built for every
+space (parallel greedy with a mutex per dof), are built on the first `ElementColoring(vb)` call too; TP spaces set
+theirs with `SetElementColoring`. `IterateElements` picks blocks without building the element colouring whenever
+tblocks ≤ 1.5·nels/nt: every element colouring of the same elements takes at least nels/nt, so the old rule
+(tblocks ≤ 1.5·tels) gives the same answer; only otherwise it builds the element colouring to compare. Fixed on the
+way: the parallel greedy updated `maxcolor` from several threads without synchronisation (a lost update would size
+`cntcol` too small); now a per-range maximum merged with `AtomicMax`.
+Header change (`FESpace` members), so add-ons must be rebuilt.
+Test: `tests/pytest/test_lazy_block_coloring.py` (9 cases, 5 s): no block or element colouring during `Refine` for an
+unassembled space, one block colouring on the first assembly and none on the second; after 3 local refinements the
+matrix equals that of a fresh space and of a serial assembly (H1 p1/p3, VectorH1 p2, L2 p1, compound), uᵀAu equals
+`Integrate`, and a form with a boundary term (element colouring of BND) equals that of a fresh space, serial and
+parallel. The old build fails the two laziness cases and passes the correctness cases. Full suite on the new build
+(Mac): 2340 passed, 56 skipped, 0 failed (6 min 14 s).
+
+Measured on tensor, 8 threads, a 3D graded bisection hierarchy (45 levels, 947 364 tets and 164 481 dofs at the end,
+≈ 25 000 tets changed per level), autoupdate H1 P1 (assembled every level) + autoupdate L2 P0 (never assembled), summed
+over the levels (`results/lazy_block_coloring_tensor.json`; before = 20e64c748, then 20e64c748 + the first commit,
+then + both; two runs each after):
+
+| summed over 45 levels | before | lazy blocks (run 1 / 2) | + lazy element colouring (run 1 / 2) | gain |
+|---|---|---|---|---|
+| `mesh.Refine` | 51.4 s | 33.1 / 29.8 s | 28.7 / 28.4 s | **−45 %** |
+| of it netgen | 24.6 s | 26.2 / 23.4 s | 25.2 / 25.0 s | (unchanged, tensor load 13–24) |
+| of it fes autoupdate signal | 26.8 s | 6.9 / 6.3 s | 3.5 / 3.4 s | **7.8×** |
+| block colouring inside Refine | 19.7 s | 0 | 0 | |
+| block colouring, whole run | 22.8 s | 1.08 / 1.02 s | 1.06 / 1.06 s | 22× |
+| element colouring, whole run | in FinalizeUpdate (untimed) | same | never built | |
+| explicit `fes.Update()` | 4.4 s | 1.07 / 0.99 s | 0.32 / 0.32 s | 14× |
+| full P1 assembly (now builds the block colouring once) | 6.5 s | 7.6 / 7.0 s | 7.5 / 7.4 s | +0.9–1.0 s |
+| run wall time | 196 s | 175 / 172 s | 170 / 172 s | −12 % |
+
+Block colouring split (whole run): sort 0.41 s, block dofs 0.57–0.60 s, greedy 0.04 s.
+
+Matrices exact (incremental vs. full assembly: max rel. diff 1.3e-15 on every level, same as before). After both
+changes netgen's bisection and topology rebuild (≈ 25 s) are 88 % of `Refine`; the remaining 3.4 s of the fes signal
+(dof tables, free dofs, GridFunction updates, ...) are not split further. Incremental block colouring (only the blocks of new
+elements) is not done: the colouring costs 1 s over all 45 levels, about 4 % of what netgen takes on the same levels.
+
 ## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
 
 `PointBetween` re-evaluated every bisection midpoint on the OCC curve (`newp = GetPoint(t)`), whose evaluation carries
