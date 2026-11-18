@@ -273,3 +273,38 @@ unit cube, nested refinement, 8 threads, Mac M1 Max; minimum over 4 processes ×
 reverted: upstream now raises "the matrix does not exist anymore" instead of crashing when the matrix of a sparse
 factorization is gone (`test_fuzz_la.py::test_inverse_update_after_matrix_died`), and the keep_alive contradicted
 that test. `test_inverse_temporary.py` went with it.
+
+## GitLab merge requests (2026-11-18)
+
+**Where.** The official projects are `ngsolve/ngsolve` and `ngsolve/netgen` on `gitlab.tuwien.ac.at` (TU Wien SSO, not
+public; GitHub NGSolve/* is a mirror: on 2026-11-18 both masters were identical, d759c94ee and netgen 6612bca8).
+Evidence: upstream merge commits e6b0c0d8a ("…of ssh://gitlab.tuwien.ac.at:822/ngsolve/ngsolve") and f20bde6ca, and
+"See merge request ngsolve/netgen!N". CONTRIBUTING.md itself only says "pull request on GitHub". Remotes `gitlab` =
+`ssh://git@gitlab.tuwien.ac.at:822/ngsolve/{ngsolve,netgen}.git` (SSH port 822, key `~/.ssh/id_ed25519`); Edoardo
+(`edoardo.bonetti`) has push rights on both, so MR branches go into the projects directly.
+
+**Branches.** One local branch `mr/<slug>` per change (29 ngsolve, 5 netgen), cherry-picked onto GitLab master;
+conflicts resolved to the fork's merged version of the files. Commit messages cleaned (no unpublished names, no
+fork-only hashes); `public-check` clean on every branch and MR text. List, bases, tests, conflicts and results:
+`~/Applications/ngsuite/mr/TABLE.md`; MR texts `~/Applications/ngsuite/mr/texts/<slug>.md`.
+Stacks (an MR that needs another): fix-prolongation-leveldofs on fix-l2-prolongation-refined (H1 hoprolongation on a
+refined mesh goes through the L2 prolongation and crashed once the level check let it through); fix-hdiv-hoprolongation-2d
+and feature-hcurlcurl-prolongation on fix-prolongation-leveldofs; fix-svd-accelerate on feature-bla-dense-linalg;
+feature-block-forward-substitution on feature-sparse-extract, feature-block-tridiagonal on that; feature-tendexlines
+needs netgen feature-fieldlines-parallel, feature-refine1d needs netgen feature-bisect-1d.
+
+**Tests** (side build `~/Applications/ngsuite/mr/install`, Mac M1 Max, RelWithDebInfo, 5 build jobs; every branch built
+and tested alone, plus its test files on unmodified master): all 34 branches pass; every bug-fix test fails on master
+(e.g. Orthogonalize 30/64, IRSpace 6/6, dual inverse 8/13, prolongation levels 25/40). Perf-only branches
+(condensation LU, refine cluster skip, netgen field lines) give the same test results on master and branch.
+Field lines against today's master (which traces in parallel since 2231ddaf), 46,531 tets, 2000 lines:
+1 thread 9.23 → 1.71 s, 8 threads 1.31 → 0.36 s, same segments (`bench_fieldlines.py`, results
+`fieldlines_mr{master,branch}_t{1,8}_*.json`).
+
+**Pitfall found on the way.** A second superbuild found Netgen.app through PATH (`/Applications/Netgen.app/Contents/MacOS`),
+not only through NETGENDIR: NGSolve compiled against the fork's netgen headers and segfaulted in `Mesh()`.
+`mr/build.sh` removes Netgen.app from PATH, pins `Netgen_DIR`, refuses a wrong cache and smoke-tests a mesh.
+
+**Not pushed.** Each MR is pushed and opened only on Edoardo's yes for that MR. Open points: the dual-inverse fix is also
+GitHub PR NGSolve/ngsolve#102 (left untouched); the netgen field-lines MR replaces the loop of Schöberl's 2231ddaf
+(5 days old), worth asking him first.
