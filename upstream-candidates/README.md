@@ -181,4 +181,54 @@ Already upstream: OCC < 7.8 shape hasher, NG_TCL macros.
   `DenseSVD`, but the same applies to any of its legacy-LAPACK calls.
 
 ## Found, not fixed yet (local fix to do)
-(none)
+**mesh.Refine() with a live HCurl GridFunction crashes (2026-11-14).** Reproducer `checks/ngs-repro/refine_live_spaces.py` in the
+Knowledge repo (one HCurl GridFunction on a mesh refined 6 times, then Refine(): bus error / segfault in 9 of 12 runs, nondeterministic,
+also on one thread; no crash with H1/HDiv/L2 GridFunctions or a bare HCurl space). Workaround: delete GridFunctions before Refine().
+The "realcompile of nested Diff crashes" seen in the same script does not reproduce alone; it only raises the crash rate of this bug.
+Not located yet (ASAN build to do). KG `ngs-bug-refine-live-hcurl-gf`.
+
+## keep_internal=False: harmonic_extension / harmonic_extension_trans / inner_solve segfault (2026-11-13)
+Reproducer `keep_internal_operators.py` (HDG Poisson). With `condense=True, keep_internal=False` the three static-
+condensation operators crash when applied; `ComputeInternal` works. Proposal: recompute the element matrices on demand
+in those operators (as the flag doc promises) or raise a Python error. Workaround in use (DSS `hdg.py`,
+`keep_internal=False`): condensed RHS = r − A·ComputeInternal(0, r) with the matrix-free Jacobian, interiors by
+`ComputeInternal(x, r)`. Not fixed in the fork yet. KG `ngs-bug-keep-internal-operators`.
+
+## SparseMatrix.Extract(rows, cols) (2026-11-13; branch feature-sparse-extract, 896199643)
+Native submatrix A[rows, cols] (real and complex), numpy int arrays read directly, ParallelFor count and fill, sorted
+columns; test `tests/pytest/test_sparse_extract.py`. Motivation: cutting strip blocks out of a large condensed HDG trace
+matrix took 0.3 µs per entry via COO + CreateFromCOO (31 s at 2M unknowns); with Extract 5.3 s. Built against the dev
+prefix base (1a293621e), installed in `install-extract`. Not yet rebased onto the `ngsolve` tip (the change is
+self-contained). KG `ngs-sparse-slicing`.
+
+## la.BlockForwardSubstitution (2026-11-13; branch feature-block-forward-substitution, 035467b62, on feature-sparse-extract)
+BaseMatrix y = L⁻¹x for block lower-triangular L (diagonal-block inverses + couplings to earlier blocks), loop in C++ on
+`VFlatVector` views; constructor size checks; test `tests/pytest/test_block_forward_substitution.py`. Measured: same
+speed as a Python loop over native block solves (the block UMFPACK solves dominate), so its value is API convenience and
+C++ reuse, not speed.
+
+## la.BlockTridiagonalInverse (2026-11-13; branch feature-block-tridiagonal, 026800e5a, on the two above)
+Block LU (Thomas) for a SparseMatrix<double> that is tridiagonal over given dof groups (checked), dense diagonal blocks
+via LapackInverse; test `tests/pytest/test_block_tridiagonal_inverse.py`. On one column of a condensed HDG trace system
+(4716 dofs, 66 groups of ≤ 72): same solution as UMFPACK to 1e-15, solve 8× faster (0.2 vs 1.7 ms), factor 3× faster.
+Within a causal strip sweep: a 2M-unknown bordered HDG solve in 18 s instead of 33 s with a global UMFPACK LU.
+
+## ComputeInternal (keep_internal=False): LU solve instead of inverse (2026-11-13; branch feature-lean-condensation-lu, 34e360ed8)
+The recompute path of `S_BilinearForm::ComputeInternal` inverted every interior block (getrf+getri) for one vector; now
+getrf+getrs on the row-major block (solve with 'T'), real case. HDG with 324 interior dofs per element: 1.32 s → 0.77 s
+per pass, identical solution. Related: `ngs-bug-keep-internal-operators` (harmonic_extension(_trans)/inner_solve
+segfault in this mode) is not fixed yet.
+
+## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
+
+`PointBetween` re-evaluated every bisection midpoint on the OCC curve (`newp = GetPoint(t)`), whose evaluation carries
+absolute noise of ~1e-16. Refining repeatedly towards a point on an OCC edge, midpoints of neighbouring segments
+coincide once the element size reaches ~1e-16 (depth ~53): zero-determinant elements, NaN in the assembled matrix,
+and a misleading "CalcLU: matrix singular" from the block-Jacobi smoother of `Preconditioner(a, "multigrid")` in `Assemble`.
+Fix: if `|p2 - p1| < 1e4·eps·max(1, edge length)`, keep the linear midpoint (the sag at that size is far below
+resolution). Larger segments follow the old path; circle, `Curve(3)`, 5 refinements: coordinates identical to the
+bit (max difference 0.0).
+Test: `tests/pytest/test_occ_deep_bisection.py` (OCC 2×2 checkerboard, bisection towards the cross point to depth 85,
+assemble with the multigrid preconditioner at every step). Before: fails at depth 53 (1 297 dofs, 0.3 s). After: passes
+to depth 85, 1.1 s. Mac, dev build 6.2.2608-457.
+Possible follow-up (not done): a degenerate-element / NaN check in `Assemble` naming the element.
