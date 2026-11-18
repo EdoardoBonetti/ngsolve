@@ -524,6 +524,7 @@ namespace ngcomp
   class DiffOpIdHDivDiv_old : public DiffOp<DiffOpIdHDivDiv_old<D> >
   { 
   public:
+    using FiniteElementType = HDivDivFiniteElement<D>;
     static constexpr int DIM = 1;
     static constexpr int DIM_SPACE = D;
     static constexpr int DIM_ELEMENT = D;
@@ -585,6 +586,7 @@ namespace ngcomp
   class DiffOpVecIdHDivDiv_old : public DiffOp<DiffOpVecIdHDivDiv_old<D> >
   { 
   public:
+    using FiniteElementType = HDivDivFiniteElement<D>;
     static constexpr int DIM = 1;
     static constexpr int DIM_SPACE = D;
     static constexpr int DIM_ELEMENT = D;
@@ -663,6 +665,7 @@ namespace ngcomp
   {
     
   public:
+    using FiniteElementType = HDivDivFiniteElement<D>;
     static constexpr int DIM = 1;
     static constexpr int DIM_SPACE = D;
     static constexpr int DIM_ELEMENT = D;
@@ -1040,8 +1043,8 @@ namespace ngcomp
         if (ma->GetDimension() == 2 && ni.GetType() == NT_FACE)
 	  {
 	    Array<int> elnr;
-	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (auto sel = ma->GetNode<2>(ni.GetNr()).surface_el; sel >= 0) elnr.Append(sel);   // 2D: face -> element
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 		order_inner[elnr[0]] = order;
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -1064,8 +1067,8 @@ namespace ngcomp
 	if (ma->GetDimension() == 2 && ni.GetType() == NT_FACE)
 	  {
 	    Array<int> elnr;
-	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (auto sel = ma->GetNode<2>(ni.GetNr()).surface_el; sel >= 0) elnr.Append(sel);   // 2D: face -> element
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 	      return order_inner[elnr[0]][0];
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -1084,7 +1087,7 @@ namespace ngcomp
     Ngs_Element ngel = ma->GetElement(ei);
     if (!ei.IsVolume())
     {
-      if(!discontinuous)
+      if(!discontinuous && ei.VB() == BND)
       {
         auto feseg = new (alloc) HDivDivSurfaceFE<ET_SEGM> (order);
         auto fetr = new (alloc) HDivDivSurfaceFE<ET_TRIG> (order);
@@ -1241,6 +1244,7 @@ namespace ngcomp
     Ngs_Element ngel = ma->GetElement(ei);
     
     dnums.SetSize0();
+    if (ei.VB() > BND) return;
 
     for(auto f : ngel.Facets())
       dnums += IntRange (first_facet_dof[f],

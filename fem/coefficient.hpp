@@ -14,6 +14,8 @@
 #include "intrule.hpp"
 #include "elementtransformation.hpp"
 
+namespace ngcomp { class FESpace; }
+
 namespace ngfem
 {
   
@@ -38,7 +40,42 @@ namespace ngfem
     NonZero & operator*= (const NonZero & nz2) { nz = nz && nz2.nz; return *this; }        
   };
 
-  /** 
+  class ProxyFunction;
+  class CoefficientFunction;
+
+  // where a CoefficientFunction is evaluated: checked once before any element is touched
+  struct NGS_DLL_HEADER CFContext
+  {
+    // LOCAL: expression of a local equation (NewtonCF), proxies are its unknowns
+    enum Purpose { BILINEAR, LINEAR, ENERGY, EVALUATE, LOCAL };
+    Purpose purpose = EVALUATE;
+    const void * mesh = nullptr;     // MeshAccess*, nullptr if unknown
+    int dim = -1;                    // space dimension, -1 if unknown
+    VorB vb = VOL;                   // VorB of the integral
+    VorB element_vb = VOL;           // BND for element_boundary
+    bool skeleton = false;
+    bool pairing = false;            // contact pairs: Other() is the paired element
+    bool allow_complex = true;
+    int nregions[4] = { -1, -1, -1, -1 };
+    shared_ptr<ngcomp::FESpace> trialspace, testspace;
+    // compatibility of a proxy with the form's space (provided by comp)
+    std::function<void(const ProxyFunction&, const ngcomp::FESpace&, VorB)> check_proxy;
+
+    // VorB of the elements the CF is evaluated on
+    VorB EvalVB() const { return skeleton ? VOL : vb; }
+    int ElementDim() const { return dim - int(EvalVB()); }
+    // points lie on a facet (or a lower dimensional entity)
+    bool OnFacet() const { return skeleton || element_vb != VOL || vb != VOL; }
+    // points lie on facets (codimension 1) of the elements they are evaluated on
+    bool OnElementFacet() const { return skeleton || element_vb == BND; }
+    string Description() const;
+    bool SameAs (const CFContext & c) const;
+  };
+
+  // walks the DAG once, calls CheckContext on every node, prefixes errors with the node
+  NGS_DLL_HEADER void CheckContext (const CoefficientFunction & cf, const CFContext & ctx);
+
+  /**
       coefficient functions
   */
   class NGS_DLL_HEADER CoefficientFunction : public enable_shared_from_this<CoefficientFunction>
@@ -81,7 +118,27 @@ namespace ngfem
     virtual void CalcEquivalenceKey();
     const string & EquivalenceKey();
     ///
-    virtual bool DefinedOn (const ElementTransformation & trafo) { return true; }
+    // can the CF be evaluated on the element: own condition and the evaluated inputs
+    virtual bool DefinedOn (const ElementTransformation & trafo);
+    // own condition of the node, without its inputs
+    virtual bool LocallyDefinedOn (const ElementTransformation & trafo) const { return true; }
+    // false: LocallyDefinedOn is true everywhere
+    virtual bool RestrictsDefinition () const { return false; }
+    // some node of the DAG restricts, cached (the DAG does not change)
+    bool DefinitionRestricted () const;
+  private:
+    // filled once, a copy starts empty
+    struct DefinitionCache
+    {
+      std::atomic<signed char> restricted { -1 };
+      Array<CoefficientFunction*> inputs;   // the restricted inputs
+      DefinitionCache () = default;
+      DefinitionCache (const DefinitionCache &) { }
+      DefinitionCache & operator= (const DefinitionCache &) { return *this; }
+    };
+    mutable DefinitionCache definition_cache;
+    void FillDefinitionCache () const;
+  public:
     ///
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const = 0;
     
@@ -314,6 +371,19 @@ namespace ngfem
     { return Array<shared_ptr<CoefficientFunction>>(); }
     virtual bool StoreUserData() const { return false; }
 
+    // throws if this node cannot be evaluated in the context (no element is touched)
+    virtual void CheckContext (const CFContext & ctx) const { ; }
+    // context of the inputs, nullptr: inputs are not checked
+    virtual const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const { return &ctx; }
+    // false: input nr is not evaluated in the context, and not checked
+    virtual bool EvaluatesInput (const CFContext & ctx, int nr) const { return true; }
+    // false: the node evaluates its inputs itself (other points or elements), a compiled CF must not
+    virtual bool UsesInputValues() const { return true; }
+
+    // last point-evaluation context accepted by the gate
+    mutable const void * gate_mesh = nullptr;
+    mutable int gate_key = -1;
+    mutable size_t gate_stamp = 0;
   };
 
   
@@ -556,7 +626,7 @@ namespace ngfem
     void Evaluate(const BaseMappedIntegrationPoint & ip,
                   FlatVector<> result) const override
     {
-      FlatMatrix<double,ColMajor> mat(Dimension(), 1, &result(0));
+      FlatMatrix<double,ColMajor> mat(Dimension(), 1, result.Data());
       ip.IntegrationRuleFromPoint([this,mat] (const BaseMappedIntegrationRule & ir)
                                   { static_cast<const TCF*>(this)->T_Evaluate (ir, BareSliceMatrix<double,ColMajor>(mat)); });
     }
@@ -564,7 +634,7 @@ namespace ngfem
     void Evaluate(const BaseMappedIntegrationPoint & ip,
                   FlatVector<Complex> result) const override
     {
-      FlatMatrix<Complex,ColMajor> mat(Dimension(), 1, &result(0));
+      FlatMatrix<Complex,ColMajor> mat(Dimension(), 1, result.Data());
       ip.IntegrationRuleFromPoint([this,mat] (const BaseMappedIntegrationRule & ir)
                                   { static_cast<const TCF*>(this)->T_Evaluate (ir, BareSliceMatrix<Complex,ColMajor>(mat)); });
     }
@@ -745,6 +815,8 @@ namespace ngfem
   class NGS_DLL_HEADER PlaceholderCoefficientFunction : public CoefficientFunction
   {
     shared_ptr<CoefficientFunction> cf;
+    // contexts accepted so far, Set checks the new function against them
+    mutable Array<CFContext> contexts;
   public:
     PlaceholderCoefficientFunction() = default;
     PlaceholderCoefficientFunction(shared_ptr<CoefficientFunction> _cf)
@@ -814,6 +886,8 @@ namespace ngfem
 
     Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
     { return { cf }; }
+
+    void CheckContext (const CFContext & ctx) const override;
   };
   
 
@@ -1166,8 +1240,6 @@ public:
     return string("unary operation '")+name+"'";
   }
   */
-  virtual bool DefinedOn (const ElementTransformation & trafo) override
-  { return c1->DefinedOn(trafo); } 
 
   // virtual bool ElementwiseConstant () const override { return c1->ElementwiseConstant(); }
 
@@ -1375,9 +1447,14 @@ public:
       }
     else
       {
+        // Unknown functions need not map zero to zero (e.g. exp or a spline).
+        // PreservesZero concerns values only; derivative masks stay conservative.
+        bool preserves_zero = false;
+        if constexpr (requires { OP::PreservesZero(); })
+          preserves_zero = OP::PreservesZero();
         for (size_t i = 0; i < values.Size(); i++)
           {
-            values[i].Value() = v1[i].Value();
+            values[i].Value() = !preserves_zero || v1[i].Value();
             values[i].DValue(0) = v1[i].DValue(0);
             values[i].DDValue(0) = v1[i].DValue(0) || v1[i].DDValue(0);
           }
@@ -1500,9 +1577,6 @@ public:
           }
       }
   }
-
-  virtual bool DefinedOn (const ElementTransformation & trafo) override
-  { return c1->DefinedOn(trafo) && c2->DefinedOn(trafo); }
 
   virtual Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
   { return Array<shared_ptr<CoefficientFunction>>({ c1, c2 }); }
@@ -1722,7 +1796,8 @@ public:
           values(i) = v1(i) * v2(i);
         else
           {
-            values(i).Value() = v1(i).Value() || v2(i).Value();
+            // A general binary function can be nonzero even at (0,0).
+            values(i).Value() = true;
             values(i).DValue(0) = v1(i).DValue(0) || v2(i).DValue(0);
             values(i).DDValue(0) = v1(i).DValue(0) || v2(i).DValue(0) || v1(i).DDValue(0) || v2(i).DDValue(0);
           }
@@ -1742,6 +1817,11 @@ public:
     }
     ~DiffShapeCF() override;
     Array<shared_ptr<CoefficientFunction>> Eulerian_gridfunctions;
+    // not evaluated, only used by shape differentiation
+    Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
+    { return Array<shared_ptr<CoefficientFunction>> (Eulerian_gridfunctions); }
+    const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const override { return nullptr; }
+    bool UsesInputValues() const override { return false; }
   };
 
 
@@ -1816,9 +1896,14 @@ INLINE shared_ptr<CoefficientFunction> BinaryOpCF(shared_ptr<CoefficientFunction
   NGS_DLL_HEADER bool IsOtherCoefficientFunction (CoefficientFunction & coef);
 
   
+  // one entry per region of the codim vb, without vb the list is used for the regions of every codim
   NGS_DLL_HEADER shared_ptr<CoefficientFunction>
   MakeDomainWiseCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci,
                                      optional<VorB> vb=nullopt);
+
+  // cfs[vb]: one entry per region of the codim vb, nullptr is undefined, an empty array leaves the codim undefined
+  NGS_DLL_HEADER shared_ptr<CoefficientFunction>
+  MakeRegionCoefficientFunction (const std::array<Array<shared_ptr<CoefficientFunction>>,4> & cfs);
   
 
 

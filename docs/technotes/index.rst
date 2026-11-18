@@ -38,13 +38,31 @@ with the documentation (``make technotes``, needs ``latexmk`` for the PDF and
     ``late``, ``densefac``, ``lastdofs`` and ``waitfrac`` of ``Inverse``,
     and the measured fill.
 
+**2026-06** `Mixed-dimensional regions <2026-06_mixed_regions.html>`_ (`PDF <2026-06_mixed_regions.pdf>`__)
+    *Christopher Lackner, Joachim Schöberl.*
+    One object (``MixedRegion``) for regions of several codimensions: set
+    operations, closure, boundary and star from the region incidence of the
+    mesh. Use in ``dirichlet`` and ``definedon`` of spaces, ``RegionCF`` and
+    mesh-free descriptors such as ``BND("a") | BBND("b")``; the closed
+    ``definedon``.
+
+**2026-07** `Traces and co-dimension <2026-07_trace_codimension.html>`_ (`PDF <2026-07_trace_codimension.pdf>`__)
+    *Michael Neunteufel, Rafael Dorigo, Joachim Schöberl.*
+    Which operator a trial function, a test function or a ``GridFunction``
+    uses on boundary faces and edges: ``Trace()`` is required where the
+    restriction is a projection (``HCurl``, ``HDiv``, surface gradients) and
+    optional for values of ``H1`` and for surface spaces. ``DefinedOnRegion``,
+    drawing of surface functions, changes for existing scripts.
+
 Adding a note
 -------------
 
 Take the next number ``<year>-<running number>``, create
 ``docs/technotes/<number>_<name>/<name>.tex``, put figures next to it, write
-the number into its ``\date`` line, and add an entry above that links to
-``<number>_<name>.html`` and ``<number>_<name>.pdf``.
+the number and the revision date (``version 2026-11-17``) into its ``\date``
+line, and add an entry above that links to ``<number>_<name>.html`` and
+``<number>_<name>.pdf``. Set the date anew whenever a note is revised, also
+when only the syntax in its listings changed.
 
 The HTML page is made from the same source by ``tex2html.py`` and pandoc.
 Check it in a browser, pandoc knows less LaTeX than LaTeX:

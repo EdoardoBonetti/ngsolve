@@ -25,13 +25,15 @@ namespace ngsbem
     int DimRef() const override { return diffop->DimRef(); }
 
     virtual bool SupportsVB (VorB checkvb) const override { return diffop->SupportsVB(checkvb); }
+    bool DeclaresElementType () const override { return diffop->DeclaresElementType(); }
+    bool OnlyOnFacets () const override { return diffop->OnlyOnFacets(); }
 
     virtual IntRange UsedDofs(const FiniteElement & fel) const override { return diffop->UsedDofs(fel); }
     virtual IntRange UsedDofs(const FiniteElement & fel, int facetnr) const override { return diffop->UsedDofs(fel, facetnr); }
 
     auto BaseDiffOp() const { return diffop; }
 
-    void CheckElement (const FiniteElement& fel) const override { }
+    void CheckElement (const FiniteElement& fel) const override { diffop->CheckElement(fel); }
     
     void CalcMatrix (const FiniteElement & fel,
                      const BaseMappedIntegrationPoint & mip,

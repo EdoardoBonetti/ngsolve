@@ -23,7 +23,7 @@ namespace ngcomp
     shared_ptr<GridFunction> gf_shared_ptr;
     GridFunction* gf;
     shared_ptr<FESpace> fes;
-    shared_ptr<DifferentialOperator> diffop[4];
+    EvaluatorTable diffop;   // the operator is chosen by the co-dimension of the element
     int comp;
     GridFunctionCoefficientFunction (shared_ptr<DifferentialOperator> adiffop,
                                      shared_ptr<DifferentialOperator> atrace_diffop = nullptr,
@@ -39,6 +39,9 @@ namespace ngcomp
 				     shared_ptr<DifferentialOperator> attrace_diffop = nullptr,
 				     shared_ptr<DifferentialOperator> atttrace_diffop = nullptr,
                                      int acomp = 0);
+    // operators and trace level as given
+    GridFunctionCoefficientFunction (shared_ptr<GridFunction> agf,
+                                     const EvaluatorTable & adiffop, int acomp = 0);
     GridFunctionCoefficientFunction (shared_ptr<GridFunction> agf, 
                                      shared_ptr<BilinearFormIntegrator> abfi, int acomp = 0);
     GridFunctionCoefficientFunction (shared_ptr<GridFunction> agf, shared_ptr<ProxyFunction> proxy);
@@ -49,7 +52,8 @@ namespace ngcomp
     virtual bool IsComplex() const;
     virtual int Dimension() const;
     virtual Array<int> Dimensions() const;
-    virtual bool DefinedOn (const ElementTransformation & trafo) override;
+    bool LocallyDefinedOn (const ElementTransformation & trafo) const override;
+    bool RestrictsDefinition () const override { return true; }
     void SelectComponent (int acomp) { comp = acomp; }
     const GridFunction & GetGridFunction() const { return *gf; }
       using CoefficientFunction::Evaluate;
@@ -89,6 +93,8 @@ namespace ngcomp
 
     shared_ptr<CoefficientFunction> Primary() const override;
     shared_ptr<GridFunctionCoefficientFunction> GetTrace() const;
+    void CheckContext (const CFContext & ctx) const override;
+    string GetDescription () const override;
   };
 
 
@@ -142,10 +148,14 @@ namespace ngcomp
     ///
     virtual void DoArchive (Archive & archive) override;
     ///  
-    virtual BaseVector & GetVector (int comp = 0) { return *vec[comp]; }
-    virtual const BaseVector & GetVector (int comp = 0) const  { return *vec[comp]; }
+    virtual BaseVector & GetVector (int comp = 0) { CheckMultiDim(comp); return *vec[comp]; }
+    virtual const BaseVector & GetVector (int comp = 0) const  { CheckMultiDim(comp); return *vec[comp]; }
     ///  
-    virtual shared_ptr<BaseVector> GetVectorPtr (int comp = 0) const  { return vec[comp]; }
+    virtual shared_ptr<BaseVector> GetVectorPtr (int comp = 0) const  { CheckMultiDim(comp); return vec[comp]; }
+    // multidim=0 GridFunctions have no vectors
+    void CheckMultiDim (int comp) const
+    { if (comp < 0 || comp >= vec.Size()) ThrowMultiDim(comp); }
+    [[noreturn]] void ThrowMultiDim (int comp) const;
     auto GetVectors() const { return MultiVector(vec); }
     ///
     void SetNested (int anested = 1) { nested = anested; }
@@ -217,9 +227,9 @@ namespace ngcomp
       // derivcf is not set -> initialize it
       res =
         make_shared<GridFunctionCoefficientFunction> (dynamic_pointer_cast<GridFunction> (shared_from_this()),
-                                                      GetFESpace()->GetFluxEvaluator(),
-                                                      GetFESpace()->GetFluxEvaluator(BND),
-                                                      GetFESpace()->GetFluxEvaluator(BBND));
+                                                      EvaluatorTable (GetFESpace()->GetFluxEvaluator(),
+                                                                      GetFESpace()->GetFluxEvaluator(BND),
+                                                                      GetFESpace()->GetFluxEvaluator(BBND), nullptr));
       res -> generated_from_deriv = true;
       derivcf = res;
       return res;
@@ -345,6 +355,9 @@ namespace ngcomp
 
   
   extern NGS_DLL_HEADER void Visualize(shared_ptr<GridFunction> gf, const string & name);
+
+  /// gf can deform mesh ma: real, vector-valued H1-type of the mesh dimension, on ma, up to date
+  extern NGS_DLL_HEADER void CheckDeformation (const GridFunction & gf, const MeshAccess & ma);
   
   template <class SCAL>
   class NGS_DLL_HEADER S_GridFunction : public GridFunction
@@ -517,10 +530,21 @@ namespace ngcomp
   {
     shared_ptr<MeshAccess> ma;
     shared_ptr<CoefficientFunction> cf;
+    // evaluated on surface elements: cf, or in 3D through the adjacent volume element
+    shared_ptr<CoefficientFunction> surfcf;
+    // which kinds of elements the context gate accepted
+    bool vol_ok = false, surf_ok = false, seg_ok = false;
+    size_t gate_stamp = size_t(-1);
+    // GridFunctions in cf and their update levels at the last gate
+    Array<const GridFunction*> gate_gfs;
+    Array<int> gate_levels;
+    void Gate ();
+    void Regate ();
     // LocalHeap lh;
   public:
+    // defer_gate: check at the first draw (GridFunction not yet updated)
     VisualizeCoefficientFunction (shared_ptr<MeshAccess> ama,
-				  shared_ptr<CoefficientFunction> acf);
+				  shared_ptr<CoefficientFunction> acf, bool defer_gate = false);
     
     virtual ~VisualizeCoefficientFunction ();
   

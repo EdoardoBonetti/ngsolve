@@ -37,6 +37,73 @@ namespace ngfem
   { ; }
 
 
+  string CFContext :: Description () const
+  {
+    static const char * pnames[] = { "bilinear form", "linear form", "energy", "evaluation", "local equation" };
+    string s = string(pnames[purpose]) + " on " + ToString(vb);
+    if (skeleton) s += ", skeleton";
+    if (element_vb != VOL) s += ", element_vb = " + ToString(element_vb);
+    if (dim >= 0) s += ", mesh dimension " + ToString(dim);
+    return s;
+  }
+
+  bool CFContext :: SameAs (const CFContext & c) const
+  {
+    return purpose == c.purpose && mesh == c.mesh && dim == c.dim && vb == c.vb &&
+      element_vb == c.element_vb && skeleton == c.skeleton && pairing == c.pairing && allow_complex == c.allow_complex &&
+      trialspace == c.trialspace && testspace == c.testspace;
+  }
+  
+  // returns whether the node introduces complex values (proxies of complex spaces do not)
+  static bool CheckContextRec (const CoefficientFunction & cf, const CFContext & ctx,
+                               std::map<pair<const CoefficientFunction*,int>,bool> & done)
+  {
+    int key = int(ctx.vb) | (int(ctx.element_vb) << 2) | (int(ctx.skeleton) << 4);
+    if (auto pos = done.find ({&cf, key}); pos != done.end())
+      return pos->second;
+    done[{&cf, key}] = false;
+
+    try
+      {
+        cf.CheckContext (ctx);
+      }
+    catch (const Exception & e)
+      {
+        string desc = cf.GetDescription();
+        if (desc == typeid(cf).name()) desc = Demangle(desc.c_str());
+        throw Exception ("'" + desc + "' in " + ctx.Description() + ": " + e.What());
+      }
+
+    CFContext buffer;
+    const CFContext * ictx = cf.InputContext (ctx, buffer);
+    bool complex_input = false, rc_input = false;
+    if (ictx)
+      {
+        auto inputs = cf.InputCoefficientFunctions();
+        for (int nr : Range(inputs))
+          if (inputs[nr] && cf.EvaluatesInput (ctx, nr))
+            {
+              rc_input |= CheckContextRec (*inputs[nr], *ictx, done);
+              complex_input |= inputs[nr]->IsComplex();
+            }
+      }
+
+    bool rc = false;
+    if (cf.IsComplex() && !dynamic_cast<const ProxyFunction*> (&cf))
+      rc = ictx ? (rc_input || !complex_input) : true;
+    done[{&cf, key}] = rc;
+    return rc;
+  }
+
+  void CheckContext (const CoefficientFunction & cf, const CFContext & ctx)
+  {
+    std::map<pair<const CoefficientFunction*,int>,bool> done;
+    bool rc = CheckContextRec (cf, ctx, done);
+    if (rc && !ctx.allow_complex)
+      throw Exception ("complex valued '" + cf.GetDescription() + "' in a real " + ctx.Description());
+  }
+
+
   void CoefficientFunction :: CalcEquivalenceKey()
   {
     stringstream ss;
@@ -52,14 +119,49 @@ namespace ngfem
     return equivalence_key; 
   }
 
+  void CoefficientFunction :: FillDefinitionCache () const
+  {
+    Array<CoefficientFunction*> inputs;
+    if (UsesInputValues())
+      for (auto & incf : InputCoefficientFunctions())
+        if (incf && incf->DefinitionRestricted())
+          inputs.Append (incf.get());
+    signed char r = RestrictsDefinition() || inputs.Size();
+    // inputs are computed outside the lock, only the publication is serialized
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (definition_cache.restricted.load (std::memory_order_relaxed) < 0)
+      {
+        definition_cache.inputs = std::move(inputs);
+        definition_cache.restricted.store (r, std::memory_order_release);
+      }
+  }
+
+  bool CoefficientFunction :: DefinitionRestricted () const
+  {
+    if (definition_cache.restricted.load (std::memory_order_acquire) < 0)
+      FillDefinitionCache();
+    return definition_cache.restricted.load (std::memory_order_acquire);
+  }
+
+  bool CoefficientFunction :: DefinedOn (const ElementTransformation & trafo)
+  {
+    if (!DefinitionRestricted()) return true;
+    if (!LocallyDefinedOn (trafo)) return false;
+    for (auto incf : definition_cache.inputs)
+      if (!incf->DefinedOn (trafo)) return false;
+    return true;
+  }
+
   void CoefficientFunction :: GenerateCode(Code &code, FlatArray<int> inputs, int index) const
   {
     string mycode =
       string("// GenerateCode() not overloaded for: ") + Demangle(typeid(*this).name()) + "\n"
       + R"CODE_(    typedef {scal_type} TStack{index};
-    STACK_ARRAY(TStack{index}, hmem{index}, mir.Size()*{dim});
+    TStack{index} * hmem{index} = ngs_tlheap.Alloc<TStack{index}>(mir.Size()*{dim});
     {values_type} {values}({rows}, {cols}, reinterpret_cast<{scal_type}*>(&hmem{index}[0]));
-    {
+    )CODE_";
+    string evaluate = R"CODE_({
       const CoefficientFunction & cf = *reinterpret_cast<CoefficientFunction*>({this});
       {values} = {scal_type}(0.0);
       cf.Evaluate(mir, {values});
@@ -80,6 +182,11 @@ namespace ngfem
     variables["rows"] = code.is_simd ? rows : cols;
     variables["cols"] = code.is_simd ? cols : rows;
     code.header += Code::Map(mycode, variables);
+    // in a region branch: evaluate with the first point, only if the branch is taken
+    if (code.in_branch)
+      code.body += "if (i == 0)\n" + Code::Map(evaluate, variables);
+    else
+      code.header += Code::Map(evaluate, variables);
 
     // code.Declare(code.res_type, index, Dimensions());
     code.Declare(index, Dimensions(), IsComplex());
@@ -203,14 +310,23 @@ namespace ngfem
   shared_ptr<CoefficientFunction>
   CoefficientFunction :: Transform (CoefficientFunction::T_Transform & transformation) const
   {
-    if (InputCoefficientFunctions().Size())
-      throw Exception("Transform not overloaed, desc = "+GetDescription());
-    
     auto thisptr = const_pointer_cast<CoefficientFunction>(this->shared_from_this());
     if (transformation.replace.find(thisptr) != transformation.replace.end()) 
       return transformation.replace[thisptr];
-    
+
+    // without an own Transform the node can only be kept if its inputs stay
+    for (auto & in : InputCoefficientFunctions())
+      if (in && in->Transform(transformation) != in)
+        throw Exception("Transform not overloaded, desc = "+GetDescription());
     return thisptr;
+  }
+  
+  static bool DependsOn (const CoefficientFunction & cf, const CoefficientFunction * var)
+  {
+    bool depends = false;
+    const_cast<CoefficientFunction&>(cf).TraverseDAG
+      ([&] (CoefficientFunction & node) { if (&node == var) depends = true; });
+    return depends;
   }
   
   shared_ptr<CoefficientFunction> CoefficientFunction ::
@@ -786,13 +902,32 @@ namespace ngfem
 
   void PlaceholderCoefficientFunction::Set(shared_ptr<CoefficientFunction> _cf)
   {
+    if (!_cf)
+      throw Exception("PlaceholderCF.Set: function is None");
+    bool cycle = false;
+    _cf->TraverseDAG ([&](CoefficientFunction & node) { if (&node == this) cycle = true; });
+    if (cycle)
+      throw Exception("PlaceholderCF.Set: the new function contains the placeholder itself");
     if(Dimensions().Size() != _cf->Dimensions().Size())
       throw Exception("Dimensions of function in PlaceholderCF must not change!");
     for(auto i : Range(Dimensions()))
       if(Dimensions()[i] != _cf->Dimensions()[i])
         throw Exception("Dimensions of function in PlaceholderCF must not change!");
+    // parents have fixed their scalar type
+    if (cf && cf->IsComplex() != _cf->IsComplex())
+      throw Exception("PlaceholderCF: the new function must be "+string(cf->IsComplex() ? "complex" : "real")+" as the old one");
+    // where the old function was accepted, the new one has to be accepted as well
+    for (auto & ctx : contexts)
+      ngfem::CheckContext (*_cf, ctx);
     cf = _cf;
     is_complex = cf->IsComplex();
+  }
+
+  void PlaceholderCoefficientFunction::CheckContext (const CFContext & ctx) const
+  {
+    for (auto & c : contexts)
+      if (c.SameAs(ctx)) return;
+    contexts.Append (ctx);
   }
 
 
@@ -829,16 +964,14 @@ namespace ngfem
         archive & val;
     }
     
-  protected:
-    void CheckRange (int elind) const
+    void CheckContext (const CFContext & ctx) const override
     {
-      if (elind < 0 || elind >= val.Size())
-        {
-          ostringstream ost;
-          ost << "DomainConstantCoefficientFunction: Element index "
-              << elind << " out of range 0 - " << val.Size()-1 << endl;
-          throw Exception (ost.str());
-        }
+      if (!ctx.mesh)
+        throw Exception ("DomainConstantCoefficientFunction needs the region index of a mesh element");
+      int nr = ctx.nregions[ctx.EvalVB()];
+      if (int(val.Size()) < max(nr, 1))
+        throw Exception ("DomainConstantCoefficientFunction: " + ToString(val.Size()) + " values for " +
+                         ToString(nr) + " regions");
     }
   };
 
@@ -852,7 +985,6 @@ namespace ngfem
   double DomainConstantCoefficientFunction :: Evaluate (const BaseMappedIntegrationPoint & ip) const
   {
     int elind = ip.GetTransformation().GetElementIndex();
-    CheckRange (elind);
     return val[elind]; 
   }
 
@@ -860,7 +992,6 @@ namespace ngfem
                                                       BareSliceMatrix<double> values) const
   {
     int elind = ir[0].GetTransformation().GetElementIndex();
-    CheckRange (elind);    
     values.AddSize(ir.Size(), 1) = val[elind];
   }
 
@@ -868,7 +999,6 @@ namespace ngfem
   void DomainConstantCoefficientFunction :: Evaluate (const SIMD_BaseMappedIntegrationRule & ir, BareSliceMatrix<SIMD<double>> values) const
   {
     int elind = ir[0].GetTransformation().GetElementIndex();
-    CheckRange (elind);        
     values.AddSize(Dimension(), ir.Size()) = val[elind];
   }
   */
@@ -877,7 +1007,6 @@ namespace ngfem
   T_Evaluate (const MIR & ir, BareSliceMatrix<T,ORD> values) const
   {
     int elind = ir[0].GetTransformation().GetElementIndex();
-    CheckRange (elind);        
     // values.AddSize(Dimension(), ir.Size()) = val[elind];
 
     size_t np = ir.Size();    
@@ -890,7 +1019,6 @@ namespace ngfem
   void DomainConstantCoefficientFunction :: Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<Complex> values) const
   {
     int elind = ir[0].GetTransformation().GetElementIndex();
-    CheckRange (elind);            
     values.AddSize(ir.Size(), 1) = val[elind]; 
   }
 
@@ -1833,9 +1961,6 @@ public:
   virtual Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
   { return Array<shared_ptr<CoefficientFunction>>({ c1 }); }
 
-  virtual bool DefinedOn (const ElementTransformation & trafo) override
-  { return c1->DefinedOn(trafo); }
-    
   using BASE::Evaluate;
   virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
   {
@@ -2118,6 +2243,8 @@ public:
     : BASE(ac2->Dimension(), ac1->IsComplex() || ac2->IsComplex()),
       c1(ac1), c2(ac2)
   {
+    if (c1->Dimension() != 1)
+      throw Exception ("MultScalVecCoefficientFunction: first factor must be scalar, dims = " + ToString(c1->Dimensions()));
     SetDimensions (c2->Dimensions());
   }
   
@@ -2201,9 +2328,10 @@ public:
   virtual void Evaluate(const BaseMappedIntegrationRule & ir,
                         BareSliceMatrix<Complex> result) const override
   {
-    STACK_ARRAY(double, hmem1, 2*ir.Size());
-    FlatMatrix<Complex> temp1(ir.Size(), 1, reinterpret_cast<Complex*> (&hmem1[0]));
-    
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<Complex> temp1(ir.Size(), 1, lh);
+
     c1->Evaluate(ir, temp1);
     c2->Evaluate(ir, result);
     for (int i = 0; i < ir.Size(); i++)
@@ -2640,10 +2768,10 @@ public:
   virtual void Evaluate(const BaseMappedIntegrationRule & ir,
                         BareSliceMatrix<Complex> result) const override
   {
-    STACK_ARRAY(double, hmem1, 2*ir.Size()*DIM);
-    FlatMatrix<Complex> temp1(ir.Size(), DIM, (Complex*)hmem1);
-    STACK_ARRAY(double, hmem2, 2*ir.Size()*DIM);
-    FlatMatrix<Complex> temp2(ir.Size(), DIM, (Complex*)hmem2);
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<Complex> temp1(ir.Size(), DIM, lh);
+    FlatMatrix<Complex> temp2(ir.Size(), DIM, lh);
 
     c1->Evaluate(ir, temp1);
     c2->Evaluate(ir, temp2);
@@ -2843,8 +2971,9 @@ public:
   virtual void Evaluate(const BaseMappedIntegrationRule & ir,
                         BareSliceMatrix<Complex> result) const override
   {
-    STACK_ARRAY(double, hmem1, 2*ir.Size()*DIM);
-    FlatMatrix<Complex> temp1(ir.Size(), DIM, (Complex*)hmem1);
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<Complex> temp1(ir.Size(), DIM, lh);
 
     c1->Evaluate(ir, temp1);
     for (int i = 0; i < ir.Size(); i++)
@@ -2927,6 +3056,23 @@ public:
     CoefficientFunction /* NoDerivative */ ::DoArchive(ar);
     ar.Shallow(cfmat) & dim1 & vecdim;
   }
+
+  Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
+  { return { cfmat }; }
+
+  shared_ptr<CoefficientFunction> Diff (const CoefficientFunction * var,
+                                        shared_ptr<CoefficientFunction> dir) const override
+  {
+    if (this == var) return dir;
+    if (!DependsOn (*cfmat, var)) return ZeroCF(Dimensions());
+    throw Exception ("Diff not implemented for Eig");
+  }
+
+  void CheckContext (const CFContext & ctx) const override
+  {
+    if (cfmat->IsComplex())
+      throw Exception ("Eig needs a real matrix");
+  }
   
   using CoefficientFunction /* NoDerivative*/ ::Evaluate;
   double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -2937,7 +3083,7 @@ public:
   {
     STACK_ARRAY(double,mem, dim1);
     FlatVector<double> vec(dim1, &mem[0]);
-    
+
     cfmat->Evaluate (ip, vec);
 
     FlatMatrix<double> mat(vecdim,vecdim, &mem[0]);
@@ -2955,8 +3101,12 @@ public:
     AutoDiffDiff<1,NonZero> nz(false);
     for (int i = 0; i < dim1; i++)
       nz += in0[i];
-    for (int i = 0; i < vecdim; i++)
-      values(i) = nz;
+    nz.DDValue(0) = nz.DValue(0) || nz.DDValue(0);
+    values = nz;
+    // The first dim1 entries are eigenvectors, which need not vanish even
+    // for a zero matrix. The remaining vecdim entries are eigenvalues.
+    for (int i = 0; i < dim1; i++)
+      values(i).Value() = true;
   }
 };
 
@@ -3212,8 +3362,9 @@ public:
   virtual void Evaluate(const BaseMappedIntegrationRule & ir,
                         BareSliceMatrix<> result) const override
   {
-    STACK_ARRAY(double,hmem,ir.Size()*dim1*sizeof(TIN)/sizeof(double));
-    FlatMatrix<TIN> inval(ir.IR().GetNIP(), dim1, reinterpret_cast<TIN*>(&hmem[0]));
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<TIN> inval(ir.IR().GetNIP(), dim1, lh);
     c1->Evaluate (ir, inval);
     for (size_t i = 0; i < ir.Size(); i++)
       result(i,0) = L2Norm(inval.Row(i));
@@ -3222,8 +3373,9 @@ public:
 
   virtual void Evaluate (const SIMD_BaseMappedIntegrationRule & ir, BareSliceMatrix<SIMD<double>> values) const override
   {
-    STACK_ARRAY(SIMD<Complex>,hmem,ir.Size()*dim1);
-    FlatMatrix<SIMD<Complex>> inval(dim1, ir.Size(), &hmem[0]);
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<SIMD<Complex>> inval(dim1, ir.Size(), lh);
     c1->Evaluate (ir, inval);
     for (size_t i = 0; i < ir.Size(); i++)
       {
@@ -3985,7 +4137,7 @@ NormalComponentProxy (const shared_ptr<CoefficientFunction> & c1,
   if (c2->Dimensions().Size() != 1 || !IsNormalVectorCF(*c2)) return nullptr;
 
   auto is_plain = [] (const ProxyFunction & p)
-  { return !p.Primary() && !p.IsOther() && p.OrderDt() == 0; };
+  { return p.IsPlain() && !p.IsOther() && p.OrderDt() == 0; };
 
   if (c1->Dimensions().Size() == 2)
     {
@@ -4133,6 +4285,7 @@ shared_ptr<CoefficientFunction> operator* (shared_ptr<CoefficientFunction> c1, s
 
 
   struct GenericConj {
+    static constexpr bool PreservesZero() { return true; }
     template <typename T> T operator() (T x) const { return Conj(x); } // from bla
     static string Name() { return "conj"; }
     SIMD<double> operator() (SIMD<double> x) const { return x; }
@@ -4400,6 +4553,9 @@ cl_UnaryOpCF<GenericIdentity>::Operator(const string & name) const
 
   shared_ptr<CoefficientFunction> EigCF (shared_ptr<CoefficientFunction> coef)
   {
+    auto dims = coef->Dimensions();
+    if (dims.Size() != 2 || dims[0] != dims[1])
+      throw Exception ("Eig needs a square matrix-valued CoefficientFunction");
     return make_shared<EigCoefficientFunction> (coef);
   }
   
@@ -4435,6 +4591,8 @@ public:
     : BASE(1, ac1->IsComplex()), c1(ac1), comp(acomp)
   {
     dim1 = c1->Dimension();
+    if (comp < 0 || comp >= dim1)
+      throw RangeException ("ComponentCoefficientFunction", comp, 0, dim1);
     elementwise_constant = c1->ElementwiseConstant();
   }
 
@@ -4515,11 +4673,12 @@ public:
                          BareSliceMatrix<Complex> result) const override
   {
     // int dim1 = c1->Dimension();
-    STACK_ARRAY(double, hmem, 2*ir.Size()*dim1);
-    FlatMatrix<Complex> temp(ir.Size(), dim1, (Complex*)hmem);
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<Complex> temp(ir.Size(), dim1, lh);
     c1->Evaluate (ir, temp);
     result.Col(0).Range(0,ir.Size()) = temp.Col(comp);
-  }  
+  }
 
   template <typename MIR, typename T, ORDERING ORD>
   void T_Evaluate (const MIR & ir, BareSliceMatrix<T,ORD> values) const
@@ -4603,6 +4762,9 @@ MakeConstantCoefficientFunction (Complex c)
 shared_ptr<CoefficientFunction>
 MakeComponentCoefficientFunction (shared_ptr<CoefficientFunction> c1, int comp)
 {
+  if (comp < 0 || comp >= c1->Dimension())
+    throw RangeException ("ComponentCoefficientFunction", comp, 0, c1->Dimension());
+
   if (c1->IsZeroCF())
     return ZeroCF( Array<int>({}) );
 
@@ -4661,6 +4823,11 @@ public:
                                 int afirst, Array<int> anum, Array<int> adist)
     : BASE(1, ac1->IsComplex()), c1(ac1), first(afirst), num(anum), dist(adist)
   {
+    if (num.Size() != dist.Size())
+      throw Exception ("SubTensorCoefficientFunction: num and dist have different sizes");
+    for (int n : num)
+      if (n < 0)
+        throw Exception ("SubTensorCoefficientFunction: negative shape");
     SetDimensions(anum);
     dim1 = c1->Dimension();    
     elementwise_constant = c1->ElementwiseConstant();
@@ -4700,6 +4867,8 @@ public:
             inputindex += indexj*dist[j];
             index /= num[j];
           }
+        if (inputindex < 0 || inputindex >= dim1)
+          throw RangeException ("SubTensorCoefficientFunction", inputindex, 0, dim1);
         mapping.Append (inputindex);
       }
   }
@@ -5538,25 +5707,47 @@ MakeSingleContractionCoefficientFunction (shared_ptr<CoefficientFunction> c1,
 
 
 
-// ************************ DomainWiseCoefficientFunction *************************************
+// ************************ RegionCoefficientFunction *************************************
 
-class DomainWiseCoefficientFunction : public T_CoefficientFunction<DomainWiseCoefficientFunction>
+  static shared_ptr<CoefficientFunction>
+  MakeRegionCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci, Array<int> first, Array<int> size);
+
+// one CoefficientFunction per region, for the regions of one or more codimensions
+class RegionCoefficientFunction : public T_CoefficientFunction<RegionCoefficientFunction>
 {
+  // entries of codim vb: ci[first[vb] + region index], region index < size[vb]
   Array<shared_ptr<CoefficientFunction>> ci;
-  typedef T_CoefficientFunction<DomainWiseCoefficientFunction> BASE;
-  optional<VorB> vb;
+  Array<int> first, size;
+  // the codim of the element selects the entries. If not, all codims with entries
+  // share them (f0, n0), and the region index alone selects.
+  bool codimwise = false;
+  int f0 = 0, n0 = 0;
+  typedef T_CoefficientFunction<RegionCoefficientFunction> BASE;
   using BASE::Evaluate;
 public:
-  // DomainWiseCoefficientFunction() = default;
-  DomainWiseCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci,
-                                 optional<VorB> avb = nullopt)
-    : BASE(1, false), ci(aci), vb(avb)
+  RegionCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci,
+                             Array<int> afirst, Array<int> asize)
+    : BASE(1, false), ci(aci), first(afirst), size(asize)
   {
+    for (int vb : Range(4))
+      if (size[vb])
+        {
+          if (n0 && (first[vb] != f0 || size[vb] != n0))
+            codimwise = true;
+          f0 = first[vb];
+          n0 = size[vb];
+        }
+
     for (auto & cf : ci)
       if (cf && cf->IsComplex()) is_complex = true;
     for (auto & cf : ci)
       if (cf)
         SetDimensions(cf->Dimensions());
+    // all entries write into one result
+    for (auto & cf : ci)
+      if (cf && cf->Dimension() != Dimension())
+        throw Exception ("region-wise CoefficientFunction: all entries must have the same dimension, got " +
+                         ToString(cf->Dimension()) + " and " + ToString(Dimension()));
 
     elementwise_constant = true;
     for (auto cf : ci)
@@ -5564,58 +5755,178 @@ public:
         elementwise_constant = false;
   }
 
-  auto GetCArgs() const { return tuple  { Array<shared_ptr<CoefficientFunction>>{ci}, vb }; }
-  /*
-  void DoArchive(Archive& ar) override
-  {
-    BASE::DoArchive(ar);
-    auto size = ci.Size();
-    ar & size;
-    ci.SetSize(size);
-    for(auto& cf : ci)
-      ar.Shallow(cf);
-  }
-  */
+  auto GetCArgs() const
+  { return tuple { Array<shared_ptr<CoefficientFunction>>{ci}, Array<int>{first}, Array<int>{size} }; }
 
-  virtual bool DefinedOn (const ElementTransformation & trafo) override
+  bool CodimWise () const { return codimwise; }
+  size_t NumRegions (VorB vb) const { return codimwise ? size[vb] : n0; }
+
+  // number of the input used in the region, -1 if undefined there
+  int SelectedInput (VorB vb, size_t index) const
   {
-    if(vb && *vb != trafo.VB())
-      return false;
-    int matindex = trafo.GetElementIndex();
-    return (matindex < ci.Size() && ci[matindex]);
+    int f = codimwise ? first[vb] : f0;
+    return (index < NumRegions(vb) && ci[f+index]) ? f+int(index) : -1;
   }
 
-  /*
-  bool ElementwiseConstant() const override
+  // number of the entry of the element's region
+  int EntryNr (const ElementTransformation & trafo) const
   {
-    for(auto cf : ci)
-      if(cf && !cf->ElementwiseConstant())
-        return false;
-    return true;
+    size_t index = trafo.GetElementIndex();
+    int nr = -1;
+    if (!codimwise)
+      {
+        if (index < size_t(n0)) nr = f0+index;
+      }
+    else
+      {
+        VorB vb = trafo.VB();
+        if (index < size_t(size[vb])) nr = first[vb]+index;
+      }
+    if (nr < 0 || !ci[nr]) ThrowUndefined (trafo);
+    return nr;
   }
-  */
-  
+
+  // the entry evaluated on the element, -1 if none
+  int EntryOn (const ElementTransformation & trafo) const
+  {
+    VorB vb = trafo.VB();
+    return size[vb] ? SelectedInput (vb, trafo.GetElementIndex()) : -1;
+  }
+
+  bool RestrictsDefinition () const override { return true; }
+  bool LocallyDefinedOn (const ElementTransformation & trafo) const override
+  { return EntryOn (trafo) >= 0; }
+  // only the entry of the region is asked
+  bool DefinedOn (const ElementTransformation & trafo) override
+  {
+    int nr = EntryOn (trafo);
+    return nr >= 0 && ci[nr]->DefinedOn (trafo);
+  }
+
+  string GetDescription () const override { return "region-wise CoefficientFunction"; }
+
+  [[noreturn]] void ThrowUndefined (const ElementTransformation & trafo) const
+  {
+    throw Exception ("region-wise CoefficientFunction is undefined in " + ToString(trafo.VB()) +
+                     " region with index " + ToString(trafo.GetElementIndex()) +
+                     ", give a value there or use default=...");
+  }
+
+  void CheckContext (const CFContext & ctx) const override
+  {
+    VorB evb = ctx.EvalVB();
+    if (!size[evb])
+      {
+        string codims;
+        for (VorB vb : { VOL, BND, BBND, BBBND })
+          if (size[vb])
+            codims += (codims.size() ? ", " : "") + ToString(vb);
+        throw Exception ("defined on " + codims + " regions, but evaluated on " + ToString(evb) + " elements");
+      }
+    // evaluation picks the entry of the region index
+    if (!ctx.mesh)
+      throw Exception ("needs the region index of a mesh element");
+    int nr = ctx.nregions[evb];
+    if (size[evb] < max(nr, 1))
+      throw Exception ("list has " + ToString(size[evb]) + " entries, but the mesh has " + ToString(nr) +
+                       " " + ToString(evb) + " regions");
+  }
+
+  // only the entries of the codim are evaluated
+  bool EvaluatesInput (const CFContext & ctx, int nr) const override
+  {
+    VorB evb = ctx.EvalVB();
+    return nr >= first[evb] && nr < first[evb]+size[evb];
+  }
+
   virtual void GenerateCode(Code &code, FlatArray<int> inputs, int index) const override
   {
-    code.body += "// DomainWiseCoefficientFunction:\n";
+    if (codimwise)
+      throw Exception ("region-wise CoefficientFunction of several codims: code is generated by the compiled CoefficientFunction");
+    Array<int> sel(n0);
+    Array<char> use(n0);
+    for (int i : Range(n0))
+      sel[i] = ci[f0+i] ? inputs[f0+i] : -1;
+    use = char(NEEDED);
+    GenerateCode (code, index, "domain_index", sel, use, FlatArray<string>());
+  }
+
+  enum { NEEDED, UNUSED, UNREACHED };
+  // var: the number of the region, sel: per region the input step, -1 if undefined,
+  // use: per region, UNUSED: the result is not used there, UNREACHED: the code is not executed there
+  // branch[j]: code of the steps needed only where input step j is used, goes into its case block
+  void GenerateCode (Code & code, int index, string var, FlatArray<int> sel, FlatArray<char> use,
+                     FlatArray<string> branch) const
+  {
+    code.body += "// RegionCoefficientFunction:\n";
+    std::map<int,Array<int>> regions;
+    for (int region : Range(sel))
+      if (sel[region] >= 0 && use[region] == NEEDED)
+        regions[sel[region]].Append (region);
+
+    // plain scalar code has one type only
+    bool probes = code.is_simd || code.deriv;
+    bool hidden = false;
     string type = "decltype(0.0";
-    for(int in : inputs)
-      type += "+"+Var(in,0,Dimensions()).S();
+    for (auto & [in, domains] : regions)
+      {
+        string val = Var(in,0,Dimensions()).S();
+        if (size_t(in) < branch.Size() && branch[in].size())
+          {
+            hidden = true;
+            if (!probes) continue;
+            // an input inside of a case block is not visible: a lambda with its code, never called, gives the type
+            string probe = "type_" + ToLiteral(index) + "_" + ToLiteral(in);
+            code.body += "[[maybe_unused]] auto " + probe + " = [&] () {\n" + branch[in] + "return " + val + ";\n};\n";
+            val = probe + "()";
+          }
+        type += "+"+val;
+      }
     type += ")";
+    if (hidden && !probes)
+      type = code.GetType (IsComplex());
     code.Declare (type, index, Dimensions());
-    code.body += "switch(domain_index) {\n";
-    for(int domain : Range(inputs))
-    {
-        code.body += "case " + ToLiteral(domain) + ": \n";
+    code.body += "switch(" + var + ") {\n";
+    for (auto & [in, domains] : regions)
+      {
+        for (int domain : domains)
+          code.body += "case " + ToLiteral(domain) + ":\n";
+        code.body += "{\n";
+        if (size_t(in) < branch.Size())
+          code.body += branch[in];
         for (int i = 0; i < Dimension(); i++)
-          code.body += "  "+Var(index, i, Dimensions()).Assign(Var(inputs[domain], i, Dimensions()), false);          
+          code.body += "  "+Var(index, i, Dimensions()).Assign(Var(in, i, Dimensions()), false);
+        code.body += "}\nbreak;\n";
+      }
+    if (use.Contains(UNUSED))
+      {
+        for (int region : Range(use))
+          if (use[region] == UNUSED)
+            code.body += "case " + ToLiteral(region) + ":\n";
+        for (int i = 0; i < Dimension(); i++)
+          code.body += "  "+Var(index, i, Dimensions()).Assign(string("0.0"), false);
         code.body += "  break;\n";
-    }
+      }
     code.body += "default: \n";
+    // gpu kernels (tinybla prelude defines TB_HD) have no exceptions
+    code.body += "#ifdef TB_HD\n";
     for (int i = 0; i < Dimension(); i++)
-      code.body += "  "+Var(index, i, Dimensions()).Assign(string("0.0"), false);      
+      code.body += "  "+Var(index, i, Dimensions()).Assign(string("0.0"), false);
     code.body += "  break;\n";
+    code.body += "#else\n";
+    code.body += "  throw ngcore::Exception (\"region-wise CoefficientFunction is undefined in region with index \" + "
+      "std::to_string(domain_index)";
+    if (var != "domain_index")
+      code.body += " + \" of codim \" + std::to_string(int(domain_vb))";
+    code.body += " + \", give a value there or use default=...\");\n";
+    code.body += "#endif\n";
     code.body += "}\n";
+  }
+
+  // the same regions with other entries
+  shared_ptr<CoefficientFunction> Similar (Array<shared_ptr<CoefficientFunction>> cfs) const
+  {
+    return MakeRegionCoefficientFunction (std::move(cfs), Array<int>{first}, Array<int>{size});
   }
 
   shared_ptr<CoefficientFunction> Transform
@@ -5628,9 +5939,8 @@ public:
       return transformation.replace[thisptr];
     Array<shared_ptr<CoefficientFunction>> cfs;
     for(const auto& c : ci)
-      cfs.Append(c->Transform(transformation));
-    auto newcf =
-      make_shared<DomainWiseCoefficientFunction>(std::move(cfs));
+      cfs.Append(c ? c->Transform(transformation) : nullptr);
+    auto newcf = Similar (std::move(cfs));
     transformation.cache[thisptr] = newcf;
     return newcf;
   }
@@ -5638,10 +5948,7 @@ public:
 
   virtual Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
   {
-    Array<shared_ptr<CoefficientFunction>> cfa;
-    for (auto cf : ci)
-      cfa.Append (cf);
-    return Array<shared_ptr<CoefficientFunction>>(cfa);
+    return Array<shared_ptr<CoefficientFunction>>(ci);
   } 
 
   shared_ptr<CoefficientFunction> Operator (const string & name) const override
@@ -5653,7 +5960,7 @@ public:
         cfop.Append (cf->Operator(name));
       else
         cfop.Append (nullptr);
-    return MakeDomainWiseCoefficientFunction(std::move (cfop), vb);
+    return Similar (std::move (cfop));
   }
   
   shared_ptr<CoefficientFunction> Diff (const CoefficientFunction * var,
@@ -5666,7 +5973,7 @@ public:
         ci_deriv.Append (cf->Diff(var, dir));
       else
         ci_deriv.Append (nullptr);
-    return MakeDomainWiseCoefficientFunction(std::move (ci_deriv), vb);
+    return Similar (std::move (ci_deriv));
   }
 
   shared_ptr<CoefficientFunction> DiffJacobi (const CoefficientFunction * var, typename BASE::T_DJC & cache) const override
@@ -5689,7 +5996,7 @@ public:
         diff_ci.Append (cf->DiffJacobi (var, cache) -> Reshape(cf->Dimension()*dimvar));
       else
         diff_ci.Append (nullptr);
-    auto res = MakeDomainWiseCoefficientFunction (std::move(diff_ci)) -> Reshape(dimvar,this->Dimension()) -> Reshape(dimres);
+    auto res = Similar (std::move(diff_ci)) -> Reshape(dimvar,this->Dimension()) -> Reshape(dimres);
 
     cache[thisptr] = res;
     return res;
@@ -5699,8 +6006,6 @@ public:
   
   virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
   {
-    if(vb && ip.GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ip.GetTransformation().VB()) + "\n");
     Vec<1> res;
     Evaluate (ip, res);
     return res(0);
@@ -5709,35 +6014,18 @@ public:
   virtual void Evaluate(const BaseMappedIntegrationPoint & ip,
                         FlatVector<> result) const override
   {
-    if(vb && ip.GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ip.GetTransformation().VB()) + "\n");
-    result = 0;
-    int matindex = ip.GetTransformation().GetElementIndex();
-    if (matindex < ci.Size() && ci[matindex])
-      ci[matindex] -> Evaluate (ip, result);
+    ci[EntryNr (ip.GetTransformation())] -> Evaluate (ip, result);
   }
 
   virtual void Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<Complex> values) const override
   {
-    if(vb && ir[0].GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ir[0].GetTransformation().VB()) + "\n");
-    int matindex = ir.GetTransformation().GetElementIndex();
-    if (matindex < ci.Size() && ci[matindex])
-      ci[matindex] -> Evaluate (ir, values);
-    else
-      values.AddSize(ir.Size(), Dimension()) = 0.0;
+    ci[EntryNr (ir.GetTransformation())] -> Evaluate (ir, values);
   }
 
   template <typename MIR, typename T, ORDERING ORD>
   void T_Evaluate (const MIR & ir, BareSliceMatrix<T,ORD> values) const
   {
-    if(vb && ir[0].GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ir[0].GetTransformation().VB()) + "\n");
-    int matindex = ir.GetTransformation().GetElementIndex();
-    if (matindex < ci.Size() && ci[matindex])
-      ci[matindex] -> Evaluate (ir, values);
-    else
-      values.AddSize(Dimension(), ir.Size()) = T(0.0);
+    ci[EntryNr (ir.GetTransformation())] -> Evaluate (ir, values);
   }
 
   template <typename MIR, typename T, ORDERING ORD>
@@ -5745,64 +6033,23 @@ public:
                    FlatArray<BareSliceMatrix<T,ORD>> input,                       
                    BareSliceMatrix<T,ORD> values) const
   {
-    if(vb && ir[0].GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ir[0].GetTransformation().VB()) + "\n");
-    int matindex = ir.GetTransformation().GetElementIndex();
-    if (matindex < ci.Size() && ci[matindex])
-      values.AddSize(Dimension(), ir.Size()) = input[matindex];
-    else
-      values.AddSize(Dimension(), ir.Size()) = T(0.0);
+    values.AddSize(Dimension(), ir.Size()) = input[EntryNr (ir.GetTransformation())];
   }  
 
   
   virtual void Evaluate(const BaseMappedIntegrationPoint & ip,
                         FlatVector<Complex> result) const override
   {
-    if(vb && ip.GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ip.GetTransformation().VB()) + "\n");
-    result = 0;
-    int matindex = ip.GetTransformation().GetElementIndex();
-    if (matindex < ci.Size() && ci[matindex])
-      ci[matindex] -> Evaluate (ip, result);
+    ci[EntryNr (ip.GetTransformation())] -> Evaluate (ip, result);
   }
   
   virtual Complex EvaluateComplex (const BaseMappedIntegrationPoint & ip) const override
   {
-    if(vb && ip.GetTransformation().VB() != *vb)
-      throw Exception("Try to evaluate domainwise function defined on " + ToString(*vb) + " on " + ToString(ip.GetTransformation().VB()) + "\n");
     Vec<1,Complex> res;
     Evaluate (ip, res);
     return res(0);
   }
 
-  /*
-  virtual void NonZeroPattern (const class ProxyUserData & ud,
-                               FlatVector<bool> nonzero,
-                               FlatVector<bool> nonzero_deriv,
-                               FlatVector<bool> nonzero_dderiv) const override
-  {
-    size_t dim = Dimension();
-    STACK_ARRAY(bool, mem, 3*dim);
-    FlatVector<bool> nzi(dim, &mem[0]);
-    FlatVector<bool> nzdi(dim, &mem[dim]);
-    FlatVector<bool> nzddi(dim, &mem[2*dim]);
-    nonzero = false;
-    nonzero_deriv = false;
-    nonzero_dderiv = false;
-    for (auto & aci : ci)
-      if (aci)
-        {
-          aci -> NonZeroPattern(ud, nzi, nzdi, nzddi);
-          for (size_t i = 0; i < nonzero.Size(); i++)
-            {
-              nonzero(i) |= nzi(i);
-              nonzero_deriv(i) |= nzdi(i);
-              nonzero_dderiv(i) |= nzddi(i);
-            }
-        }
-  }
-  */
-  
   virtual void NonZeroPattern (const class ProxyUserData & ud,
                                FlatArray<FlatVector<AutoDiffDiff<1,NonZero>>> input,
                                FlatVector<AutoDiffDiff<1,NonZero>> values) const override 
@@ -5815,19 +6062,68 @@ public:
   }
 };
 
+  static shared_ptr<CoefficientFunction>
+  MakeRegionCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci, Array<int> first, Array<int> size)
+  {
+    for(auto cf : aci)
+      if (cf && !cf->IsZeroCF())
+        return make_shared<RegionCoefficientFunction> (std::move(aci), std::move(first), std::move(size));
+    for(auto cf : aci)
+      if(cf)
+        return ZeroCF(cf->Dimensions());
+    if (aci.Size() == 0)
+      throw Exception("region-wise CoefficientFunction: empty list");
+    return ZeroCF(Array<int>());
+  }
+
+  shared_ptr<CoefficientFunction>
+  MakeRegionCoefficientFunction (const std::array<Array<shared_ptr<CoefficientFunction>>,4> & cfs)
+  {
+    Array<shared_ptr<CoefficientFunction>> ci;
+    Array<int> first(4), size(4);
+    for (int vb : Range(4))
+      {
+        first[vb] = ci.Size();
+        size[vb] = cfs[vb].Size();
+        for (auto & cf : cfs[vb])
+          ci.Append (cf);
+      }
+    return MakeRegionCoefficientFunction (std::move(ci), std::move(first), std::move(size));
+  }
+
   shared_ptr<CoefficientFunction>
   MakeDomainWiseCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci,
                                      optional<VorB> vb)
   {
-    for(auto cf : aci)
-      if (cf && !cf->IsZeroCF())
-        return make_shared<DomainWiseCoefficientFunction> (std::move (aci),
-                                                           vb);
-    for(auto cf : aci)
-      if(cf)
-        return ZeroCF(cf->Dimensions());
-    return nullptr;
+    // without codim the list is used for the regions of every codim
+    Array<int> first(4), size(4);
+    first = 0;
+    size = int(aci.Size());
+    if (vb)
+      for (int i : Range(4))
+        if (i != int(*vb)) size[i] = 0;
+    return MakeRegionCoefficientFunction (std::move(aci), std::move(first), std::move(size));
   }
+
+  // the class before the rename, kept to read old archives (cargs ci, vb)
+  class DomainWiseCoefficientFunction : public RegionCoefficientFunction
+  {
+    optional<VorB> vb;
+    static Array<int> Sizes (size_t n, optional<VorB> vb)
+    {
+      Array<int> size(4);
+      size = int(n);
+      if (vb)
+        for (int i : Range(4))
+          if (i != int(*vb)) size[i] = 0;
+      return size;
+    }
+  public:
+    DomainWiseCoefficientFunction (Array<shared_ptr<CoefficientFunction>> aci, optional<VorB> avb)
+      : RegionCoefficientFunction (Array<shared_ptr<CoefficientFunction>>(aci), Array<int>{0,0,0,0},
+                                   Sizes(aci.Size(), avb)), vb(avb) { ; }
+    auto GetCArgs() const { return tuple { InputCoefficientFunctions(), vb }; }
+  };
 
 
 
@@ -5859,7 +6155,7 @@ public:
   virtual void GenerateCode(Code &code, FlatArray<int> inputs, int index) const override
   {
     string mycode = R"CODE_(    typedef {scal_type} TStack{index};
-    STACK_ARRAY(TStack{index}, hmem{index}, mir.Size()*{dim});
+    TStack{index} * hmem{index} = ngs_tlheap.Alloc<TStack{index}>(mir.Size()*{dim});
     {values_type} {values}({rows}, {cols}, reinterpret_cast<{scal_type}*>(&hmem{index}[0]));
     {
       const CoefficientFunction & cf = *reinterpret_cast<CoefficientFunction*>({c1});
@@ -5910,9 +6206,23 @@ public:
   } 
   
   
+  // c1 is evaluated on the neighbour element
+  bool UsesInputValues() const override { return false; }
+
+  void CheckContext (const CFContext & ctx) const override
+  {
+    if (ctx.skeleton || ctx.pairing) return;
+    if (ctx.element_vb == VOL)
+      throw Exception ("Other() needs skeleton=True or element_boundary=True");
+    // element-boundary loops with a neighbour: bilinear forms and Integrate on volume elements
+    if (ctx.vb != VOL || ctx.element_vb != BND ||
+        (ctx.purpose != CFContext::BILINEAR && ctx.purpose != CFContext::EVALUATE))
+      throw Exception ("Other() with element_boundary/element_vb is supported only on volume elements (dx(element_boundary=True)) in bilinear forms and Integrate, use skeleton=True");
+  }
+
   virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
   {
-    throw Exception ("OtherCF::Evaluated (mip) not available");    
+    throw Exception ("OtherCF::Evaluated (mip) not available");
   }
 
   virtual void Evaluate(const BaseMappedIntegrationPoint & ip,
@@ -6320,13 +6630,6 @@ public:
   }
   
   
-  virtual bool DefinedOn (const ElementTransformation & trafo) override
-  {
-    for (auto & cf : ci)
-      if (!cf->DefinedOn(trafo)) return false;
-    return true;
-  }
-  
 
   using BASE::Evaluate;  
   virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -6392,11 +6695,16 @@ public:
                         BareSliceMatrix<Complex> result) const override
   {
     int base = 0;
+    size_t maxdim = 0;
+    for (auto & cf : ci)
+      maxdim = max(maxdim, size_t(cf->Dimension()));
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    Complex * hmem = lh.Alloc<Complex>(ir.Size()*maxdim);
     for (auto cf : ci)
       {
         int dimi = cf->Dimension();
-        STACK_ARRAY(double, hmem, 2*ir.Size()*dimi);
-        FlatMatrix<Complex> temp(ir.Size(), dimi, (Complex*)hmem);
+        FlatMatrix<Complex> temp(ir.Size(), dimi, hmem);
         cf->Evaluate(ir, temp);
         result.Cols(base,base+dimi).AddSize(ir.Size(), dimi) = temp;
         base += dimi;
@@ -6526,7 +6834,9 @@ class NGS_DLL_HEADER FrozenCoefficientFunction
   shared_ptr<CoefficientFunction>
     Operator (const string & name) const override
   {
-    return Freeze (cf->Operator(name));
+    auto op = cf->Operator(name);
+    if (!op) throw Exception ("operator " + name + " not available");
+    return Freeze (op);
   }
   
 };
@@ -6540,6 +6850,23 @@ shared_ptr<CoefficientFunction> Freeze (shared_ptr<CoefficientFunction> cf)
 
 
 
+
+  // DAG of the steps a compiled CF evaluates: inputs of nodes evaluating them themselves are no steps
+  static void TraverseEvaluationDAG (CoefficientFunction & cf, const function<void(CoefficientFunction&)> & func,
+                                     CoefficientFunction::T_Visited & visited)
+  {
+    if (!visited.insert(&cf).second) return;
+    if (cf.UsesInputValues())
+      for (auto & incf : cf.InputCoefficientFunctions())
+        if (incf) TraverseEvaluationDAG (*incf, func, visited);
+    func(cf);
+  }
+
+  static Array<shared_ptr<CoefficientFunction>> EvaluationInputs (const CoefficientFunction & cf)
+  {
+    if (!cf.UsesInputValues()) return Array<shared_ptr<CoefficientFunction>>();
+    return cf.InputCoefficientFunctions();
+  }
 
   // ///////////////////////////// Compiled CF /////////////////////////
 class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface //, public std::enable_shared_from_this<CompiledCoefficientFunction>
@@ -6558,8 +6885,22 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
     DynamicTable<int> inputs;
     size_t max_inputsize;
     Array<int> dim;
-    int totdim;
     Array<bool> is_complex;
+    // steps needed on the elements of a region
+    struct RegionSteps
+    {
+      Array<int> live;        // all of them, sorted
+      Array<size_t> eval;     // to evaluate: region-wise steps just take the value of their input
+      Array<IVec<2>> alias;   // (region-wise step, its input of the region)
+      int undefined = -1;     // a region-wise step without value there
+      Array<int> restricted;  // other live steps with an own DefinedOn condition
+      size_t dim = 0;         // total dimension of eval
+    };
+    // classes[stepclass[vb][region index]], classes[0]: all steps
+    // without codim-wise steps the classes of VOL are used for the elements of all codims
+    Array<RegionSteps> classes;
+    Array<int> stepclass[4];
+    bool codimwise = false;
     // Array<Timer*> timers;
     shared_ptr<SharedLibrary> library;
     lib_function compiled_function = nullptr;
@@ -6600,8 +6941,9 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
 
 
       SetDimensions (cf->Dimensions());
-      cf -> TraverseDAG
-        ([&] (CoefficientFunction & stepcf)
+      CoefficientFunction::T_Visited visited;
+      TraverseEvaluationDAG
+        (*cf, [&] (CoefficientFunction & stepcf)
          {
            if (handled_functions.count(getKey(stepcf))==0)
              {
@@ -6611,10 +6953,7 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
                dim.Append (stepcf.Dimension());
                is_complex.Append (stepcf.IsComplex());
              }
-         });
-      
-      totdim = 0;
-      for (int d : dim) totdim += d;
+         }, visited);
       
       cout << IM(3) << "Compiled CF:" << endl;
       for (auto cf : steps)
@@ -6625,13 +6964,118 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
       
       for (auto i : Range(steps))
         {
-          Array<shared_ptr<CoefficientFunction>> in = steps[i]->InputCoefficientFunctions();
+          Array<shared_ptr<CoefficientFunction>> in = EvaluationInputs (*steps[i]);
           max_inputsize = max2(in.Size(), max_inputsize);
           for (auto incf : in)
-            inputs.Add (i, getIndex(*incf.get()));
+            inputs.Add (i, incf ? getIndex(*incf) : -1);
         }
       cout << IM(3) << "inputs = " << endl << inputs << endl;
+      SetupActiveSteps();
+    }
 
+    // a region-wise step needs only the input of the element's region
+    void SetupActiveSteps ()
+    {
+      int n = steps.Size();
+      Array<const RegionCoefficientFunction*> regionwise(n);
+      codimwise = false;
+      for (int i : Range(n))
+        {
+          regionwise[i] = dynamic_cast<const RegionCoefficientFunction*> (steps[i]);
+          if (regionwise[i] && regionwise[i]->CodimWise())
+            codimwise = true;
+        }
+
+      classes.SetSize (0);
+      // key: pairs (step, -1), for a region-wise step (step, its input of the region) or (step, -2) without value
+      std::map<std::vector<int>,int> classnr;
+      auto addclass = [&] (const std::vector<int> & key)
+      {
+        auto [pos, isnew] = classnr.insert ({ key, int(classes.Size()) });
+        if (isnew)
+          {
+            RegionSteps cls;
+            for (size_t k = 0; k < key.size(); k += 2)
+              {
+                int i = key[k], sel = key[k+1];
+                cls.live.Append (i);
+                if (sel >= 0)
+                  cls.alias.Append (IVec<2> (i, sel));
+                else
+                  {
+                    if (sel == -2 && cls.undefined == -1) cls.undefined = i;
+                    cls.eval.Append (i);
+                    cls.dim += dim[i];
+                    if (sel == -1 && steps[i]->RestrictsDefinition())
+                      cls.restricted.Append (i);
+                  }
+              }
+            classes.Append (std::move(cls));
+          }
+        return pos->second;
+      };
+
+      std::vector<int> key;
+      for (int i : Range(n))
+        {
+          key.push_back (i);
+          key.push_back (-1);
+        }
+      addclass (key);
+
+      BitArray live(n);
+      for (VorB vb : { VOL, BND, BBND, BBBND })
+        {
+          size_t nregions = 0;
+          if (codimwise || vb == VOL)
+            for (int i : Range(n))
+              if (regionwise[i])
+                nregions = max2 (nregions, regionwise[i]->NumRegions(vb));
+          stepclass[vb].SetSize (nregions);
+          for (size_t index : Range(nregions))
+            {
+              live.Clear();
+              live.SetBit (n-1);
+              key.clear();
+              // inputs come before their consumers
+              for (int i = n-1; i >= 0; i--)
+                {
+                  if (!live.Test(i)) continue;
+                  int sel = -1;
+                  if (regionwise[i])
+                    {
+                      int nr = regionwise[i]->SelectedInput (vb, index);
+                      sel = (nr >= 0 && inputs[i][nr] >= 0) ? inputs[i][nr] : -2;
+                      if (sel >= 0) live.SetBit (sel);
+                    }
+                  else
+                    for (int in : inputs[i])
+                      if (in >= 0) live.SetBit (in);
+                  key.push_back (sel);
+                  key.push_back (i);
+                }
+              std::reverse (key.begin(), key.end());
+              stepclass[vb][index] = addclass (key);
+            }
+        }
+    }
+
+    int StepClass (const ElementTransformation & trafo) const
+    {
+      size_t index = trafo.GetElementIndex();
+      auto & cls = stepclass[codimwise ? trafo.VB() : VOL];
+      return index < cls.Size() ? cls[index] : 0;
+    }
+
+    // the steps of the element's region, each with its own condition
+    bool DefinedOn (const ElementTransformation & trafo) override
+    {
+      if (!DefinitionRestricted()) return true;
+      auto & cls = classes[StepClass(trafo)];
+      if (cls.undefined >= 0) return false;
+      for (int i : cls.restricted)
+        if (!steps[i]->LocallyDefinedOn (trafo)) return false;
+      return true;
     }
 
 
@@ -6690,8 +7134,9 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
       ar.Shallow(cf);
       if(ar.Input())
         {
-          cf -> TraverseDAG
-            ([&] (CoefficientFunction & stepcf)
+          CoefficientFunction::T_Visited visited;
+          TraverseEvaluationDAG
+            (*cf, [&] (CoefficientFunction & stepcf)
              {
                if (!steps.Contains(&stepcf))
                  {
@@ -6700,19 +7145,18 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
                    dim.Append (stepcf.Dimension());
                    is_complex.Append (stepcf.IsComplex());
                  }
-             });
-          totdim = 0;
-          for (int d : dim) totdim += d;
+             }, visited);
           inputs = DynamicTable<int> (steps.Size());
           max_inputsize = 0;
 
           for (auto i : Range(steps))
             {
-              Array<shared_ptr<CoefficientFunction>> in = steps[i]->InputCoefficientFunctions();
+              Array<shared_ptr<CoefficientFunction>> in = EvaluationInputs (*steps[i]);
               max_inputsize = max2(in.Size(), max_inputsize);
               for (auto incf : in)
                 inputs.Add (i, steps.Pos(incf.get()));
             }
+          SetupActiveSteps();
         }
     }
 
@@ -6759,15 +7203,130 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
       if(deriv==1) res_type = "AutoDiff<1," + res_type + ">";
       if(deriv==2) res_type = "AutoDiffDiff<1," + res_type + ">";
       code.res_type = res_type;
-      
-      for (auto i : Range(steps))
+
+      int n = steps.Size();
+      Array<const RegionCoefficientFunction*> regionwise(n);
+      for (int i : Range(n))
+        regionwise[i] = dynamic_cast<const RegionCoefficientFunction*> (steps[i]);
+
+      // the regions of all codims, numbered consecutively
+      Array<pair<VorB,size_t>> regions;
+      string regionvar = "domain_index";
+      string regioncode;
+      if (codimwise)
+        {
+          regionvar = "region_number";
+          regioncode = "int region_number = -1;\nswitch (int(domain_vb)) {\n";
+        }
+      for (VorB vb : { VOL, BND, BBND, BBBND })
+        {
+          if (codimwise && stepclass[vb].Size())
+            regioncode += "case " + ToLiteral(int(vb)) + ": if (domain_index >= 0 && domain_index < " + ToLiteral(int(stepclass[vb].Size())) +
+              ") region_number = " + ToLiteral(int(regions.Size())) + " + domain_index; break;\n";
+          for (size_t index : Range(stepclass[vb]))
+            regions.Append ({ vb, index });
+        }
+      if (codimwise)
+        regioncode += "}\n";
+
+      // a step goes into the innermost block containing all its uses:
+      // the case block (region-wise step, its input step) or the top level
+      typedef pair<int,int> TScope;
+      const TScope top(-1,-1);
+      Array<TScope> scope(n);
+      scope = top;
+      Array<bool> used(n);
+      used = false;
+      auto depth = [&] (TScope sc)
+      {
+        int d = 0;
+        for ( ; sc != top; sc = scope[sc.first]) d++;
+        return d;
+      };
+      auto common = [&] (TScope a, TScope b)
+      {
+        int da = depth(a), db = depth(b);
+        for ( ; da > db; da--) a = scope[a.first];
+        for ( ; db > da; db--) b = scope[b.first];
+        while (a != b)
+          {
+            a = scope[a.first];
+            b = scope[b.first];
+          }
+        return a;
+      };
+      // consumers come after their inputs: scope[i] is final when step i is reached
+      for (int i = n-1; i >= 0; i--)
+        for (int j : inputs[i])
+          if (j >= 0)
+            {
+              TScope use = regionwise[i] ? TScope(i,j) : scope[i];
+              scope[j] = used[j] ? common (scope[j], use) : use;
+              used[j] = true;
+            }
+
+      // the block is executed in the region
+      auto reached = [&] (TScope sc, VorB vb, size_t index)
+      {
+        for ( ; sc != top; sc = scope[sc.first])
+          {
+            int sel = regionwise[sc.first]->SelectedInput (vb, index);
+            if (sel < 0 || inputs[sc.first][sel] != sc.second)
+              return false;
+          }
+        return true;
+      };
+
+      Array<string> stepcode(n), branchcode(n);
+      DynamicTable<int> branchsteps(n);
+      for (int i : Range(n))
         {
           auto& step = *steps[i];
           if (!simd && deriv == 0)              
             cout << IM(3) << "step " << i << ": " << typeid(step).name() << endl;
-          code.body += string("// step ")+ToString(i)+": "+step.GetDescription()+"\n";
-          step.GenerateCode(code, inputs[i],i);
+          code.body = string("// step ")+ToString(i)+": "+step.GetDescription()+"\n";
+          code.in_branch = scope[i] != top;
+          size_t headersize = code.header.size();
+          if (regionwise[i])
+            {
+              for (int j : branchsteps[i])
+                branchcode[scope[j].second] += stepcode[j];
+              // an undefined region throws only where the step is needed
+              Array<int> sel(regions.Size());
+              Array<char> use(regions.Size());
+              for (size_t r : Range(regions))
+                {
+                  auto [vb, index] = regions[r];
+                  int nr = regionwise[i]->SelectedInput (vb, index);
+                  sel[r] = nr >= 0 ? inputs[i][nr] : -1;
+                  FlatArray<int> act = classes[stepclass[vb][index]].live;
+                  if (!reached (scope[i], vb, index))
+                    use[r] = RegionCoefficientFunction::UNREACHED;
+                  else if (!std::binary_search (act.begin(), act.end(), i))
+                    use[r] = RegionCoefficientFunction::UNUSED;
+                  else
+                    use[r] = RegionCoefficientFunction::NEEDED;
+                }
+              regionwise[i]->GenerateCode (code, i, regionvar, sel, use, branchcode);
+              for (int j : branchsteps[i])
+                branchcode[scope[j].second] = "";
+            }
+          else
+            step.GenerateCode(code, inputs[i],i);
+
+          // plain point-wise code of a leaf is for free: it stays at the top level
+          if (inputs[i].Size() == 0 && code.header.size() == headersize)
+            scope[i] = top;
+          stepcode[i] = std::move(code.body);
+          if (scope[i] != top)
+            branchsteps.Add (scope[i].first, i);
         }
+
+      code.body = regioncode;
+      code.in_branch = false;
+      for (int i : Range(n))
+        if (scope[i] == top)
+          code.body += stepcode[i];
       
       return code;
     }
@@ -6859,6 +7418,8 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
                 code.header.insert(0, "ArrayMem<int, 100> gridfunction_dnums;\n");
                 code.header.insert(0, "ArrayMem<double, 100> gridfunction_elu;\n");
             }
+            if(code.header.find("ngs_tlheap") != std::string::npos)
+              code.header.insert(0, "LocalHeap & ngs_tlheap = ngcore::TLHeap();\nHeapReset ngs_tlheap_reset(ngs_tlheap);\n");
 
             // Function name
 #ifdef WIN32
@@ -6879,6 +7440,8 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
             s << "[[maybe_unused]] auto points = mir.GetPoints();" << endl;
             s << "[[maybe_unused]] auto normals = mir.GetNormals();" << endl;
             s << "[[maybe_unused]] auto domain_index = mir.GetTransformation().GetElementIndex();" << endl;
+            if (code.body.find("domain_vb") != string::npos)
+              s << "auto domain_vb = mir.GetTransformation().VB();" << endl;
             s << "for ( auto i : Range(mir)) {" << endl;
             s << "[[maybe_unused]] auto & ip = mir[i];" << endl;
             s << code.body << endl;
@@ -6980,22 +7543,50 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
     void T_Evaluate (const MIR & ir,
                      BareSliceMatrix<T,ORD> values) const
     {
-      ArrayMem<T, 1000> hmem(ir.Size()*totdim);
+      int nr = StepClass (ir.GetTransformation());
+      if (nr == 0)
+        T_EvaluateSteps (ir, values, Range(steps.Size()), classes[0]);
+      else
+        T_EvaluateSteps (ir, values, FlatArray<size_t>(classes[nr].eval), classes[nr]);
+    }
+
+    // act: the steps to evaluate, all of them or the ones of a region
+    template <typename MIR, typename T, ORDERING ORD, typename TACT>
+    void T_EvaluateSteps (const MIR & ir, BareSliceMatrix<T,ORD> values,
+                          TACT act, const RegionSteps & cls) const
+    {
+      ArrayMem<T, 1000> hmem(ir.Size()*cls.dim);
       size_t mem_ptr = 0;
       ArrayMem<BareSliceMatrix<T,ORD>,100> temp(steps.Size());
       ArrayMem<BareSliceMatrix<T,ORD>, 100> in(max_inputsize);
 
       // used if nullptr are in tree
       BareSliceMatrix<T,ORD> zeromat(FlatMatrix<T, ORD>(0, ir.Size(), hmem.Data()));
-      for (size_t i = 0; i < steps.Size()-1; i++)
-        {
-          new (&temp[i]) BareSliceMatrix<T,ORD> (FlatMatrix<T,ORD> (dim[i], ir.Size(), &hmem[mem_ptr]));
-          mem_ptr += ir.Size()*dim[i];
-        }
+      for (size_t i : act)
+        if (i+1 < steps.Size())
+          {
+            new (&temp[i]) BareSliceMatrix<T,ORD> (FlatMatrix<T,ORD> (dim[i], ir.Size(), &hmem[mem_ptr]));
+            mem_ptr += ir.Size()*dim[i];
+          }
       
       new (&temp.Last()) BareSliceMatrix<T,ORD>(values);
 
-      for (size_t i = 0; i < steps.Size(); i++)
+      // a region-wise step of known region is its input
+      int root = -1;
+      for (auto [i, sel] : cls.alias)
+        if (size_t(i+1) < steps.Size())
+          new (&temp[i]) BareSliceMatrix<T,ORD> (temp[sel]);
+        else
+          root = sel;
+      if (cls.undefined >= 0)
+        {
+          // throws
+          for (auto & ini : in)
+            new (&ini) BareSliceMatrix<T,ORD> (zeromat);
+          steps[cls.undefined] -> Evaluate (ir, in.Range(0, inputs[cls.undefined].Size()), zeromat);
+        }
+
+      for (size_t i : act)
         {
           auto inputi = inputs[i];
           for (int nr : Range(inputi))
@@ -7007,6 +7598,8 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
           }
           steps[i] -> Evaluate (ir, in.Range(0, inputi.Size()), temp[i]);
         }
+      if (root >= 0)
+        values.AddSize(dim.Last(), ir.Size()) = temp[root];
     }
 
     /*
@@ -7158,6 +7751,8 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
     {
       return Array<shared_ptr<CoefficientFunction>>({ cf });
     }
+
+    bool IsZeroCF() const override { return cf->IsZeroCF(); }
   };
 
   // evaluates complex cf, calls func(i, j, value)
@@ -7167,8 +7762,9 @@ class CompiledCoefficientFunction : public CompiledCoefficientFunctionInterface 
     constexpr bool simd = is_same_v<MIR,SIMD_BaseMappedIntegrationRule>;
     using TC = conditional_t<simd, SIMD<Complex>, Complex>;
     size_t dim = cf.Dimension(), np = ir.Size();
-    STACK_ARRAY(TC, mem, dim*np);
-    FlatMatrix<TC, simd ? RowMajor : ColMajor> tmp(dim, np, &mem[0]);
+    auto & lh = TLHeap();
+    HeapReset hr(lh);
+    FlatMatrix<TC, simd ? RowMajor : ColMajor> tmp(dim, np, lh);
     cf.Evaluate (ir, tmp);
     for (size_t i = 0; i < dim; i++)
       for (size_t j = 0; j < np; j++)
@@ -7811,7 +8407,9 @@ static RegisterClassForArchive<T_MultVecVecCoefficientFunction<9>, CoefficientFu
 // static RegisterClassForArchive<IntegrationPointCoefficientFunction, CoefficientFunction> regipcf;
 // static RegisterClassForArchive<PolynomialCoefficientFunction, CoefficientFunction> regpolcf;
 // static RegisterClassForArchive<FileCoefficientFunction, CoefficientFunction> regfilecf;
-static RegisterClassForArchive<DomainWiseCoefficientFunction, CoefficientFunction> regdwcf;
+static RegisterClassForArchive<RegionCoefficientFunction, CoefficientFunction> regdwcf;
+
+static RegisterClassForArchive<DomainWiseCoefficientFunction, CoefficientFunction> regolddwcf;
 static RegisterClassForArchive<VectorialCoefficientFunction, CoefficientFunction> regveccf;
 static RegisterClassForArchive<ComponentCoefficientFunction, CoefficientFunction> regcompcf;
 static RegisterClassForArchive<ScaleCoefficientFunction, CoefficientFunction> regscale;

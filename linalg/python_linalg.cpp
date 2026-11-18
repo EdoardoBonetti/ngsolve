@@ -23,6 +23,39 @@ Array<T> ArrayFromVector (const std::vector<T> & vec)
 }
 
 
+// matrix dimensions are int
+static void PyCheckDim (size_t n, const char * what)
+{
+  if (n > size_t(std::numeric_limits<int>::max()))
+    throw py::value_error(string(what) + " = " + ToString(n) + " exceeds the int range");
+}
+
+// bytes of one copy of v, plus object overhead
+static size_t VectorBytes (const BaseVector & v)
+{
+  CheckAllocationSize (v.Size(), v.EntrySize()*sizeof(double), "BaseVector");
+  return v.Size()*v.EntrySize()*sizeof(double) + 128;
+}
+
+static void CheckMVCompat (const MultiVector & x, const BaseVector & y)
+{
+  if (!x.RefVec())
+    throw Exception("MultiVector without reference vector");
+  if (x.RefVec()->Size() != y.Size())
+    throw Exception("MultiVector inner product: vector size mismatch");
+  if (x.IsComplex() != y.IsComplex())
+    throw Exception("MultiVector inner product: real and complex operands cannot be mixed");
+}
+
+
+static void CheckMVCompat (const MultiVector & x, const MultiVector & y)
+{
+  if (!y.RefVec())
+    throw Exception("MultiVector without reference vector");
+  CheckMVCompat(x, *y.RefVec());
+}
+
+
 class PyLinearOperator : public BaseMatrix
 {
 protected:
@@ -52,20 +85,31 @@ public:
   VecFormat RowFormat () const override { return VecFormat(w, scal); }
   VecFormat ColFormat () const override { return VecFormat(h, scal); }
 
-  void Mult (const BaseVector & x, BaseVector & y) const override
+  DynamicVectorExpression Apply (const BaseVector & x, py::object & keep) const
   {
     shared_ptr<BaseVector> spx(const_cast<BaseVector*>(&x), &NOOP_Deleter);
-    py::object pyy = pyop * py::cast(spx);
-    auto pyv = py::cast<DynamicVectorExpression> (pyy);
-    pyv.AssignTo (1, y);
+    keep = pyop * py::cast(spx);
+    DynamicVectorExpression pyv;
+    try { pyv = py::cast<DynamicVectorExpression> (keep); }
+    catch (py::cast_error &)
+      { throw Exception("linear operator did not return a vector"); }
+    if (size_t(pyv.CreateVector().Size()) != h)
+      throw Exception("linear operator returned a vector of wrong size");
+    return pyv;
+  }
+
+  void Mult (const BaseVector & x, BaseVector & y) const override
+  {
+    py::gil_scoped_acquire gil;
+    py::object keep;
+    Apply(x, keep).AssignTo (1, y);
   }
 
   void MultAdd (double s, const BaseVector & x, BaseVector & y) const override
   {
-    shared_ptr<BaseVector> spx(const_cast<BaseVector*>(&x), &NOOP_Deleter);
-    py::object pyy = pyop * py::cast(spx);
-    auto pyv = py::cast<DynamicVectorExpression> (pyy);
-    pyv.AddTo (s, y);
+    py::gil_scoped_acquire gil;
+    py::object keep;
+    Apply(x, keep).AddTo (s, y);
   }
 };
 
@@ -90,6 +134,8 @@ void ExportSparseMatrix(py::module m)
          {
            size_t row = t[0].cast<size_t>();
            size_t col = t[1].cast<size_t>();
+           if(row >= self.Height() || col >= self.Width())
+             throw py::index_error("Access (" + ToString(row) + "," + ToString(col) + ") in " + ToString(self.Height()) + "x" + ToString(self.Width()) + " matrix!");
            self(row,col) = value;
          }, py::arg("pos"), py::arg("value"), "Set value at given position")
 
@@ -148,6 +194,15 @@ void ExportSparseMatrix(py::module m)
     .def_static("CreateFromCOO",
                 [] (const Array<int> & cindi, const Array<int> & cindj, const Array<T> & cvalues, size_t h, size_t w)
                 {
+                  PyCheckDim(h, "h"); PyCheckDim(w, "w");
+                  CheckAllocationSize (h+1, 2*sizeof(size_t), "SparseMatrix");
+                  PyCheckSize(cindj.Size(), cindi.Size(), "indj length");
+                  PyCheckSize(cvalues.Size(), cindi.Size(), "values length");
+                  for (size_t k = 0; k < cindi.Size(); k++)
+                    {
+                      PyCheckIndex(cindi[k], h, "row index");
+                      PyCheckIndex(cindj[k], w, "column index");
+                    }
                   // auto cindi = makeCArray<int>(indi);
                   // auto cindj = makeCArray<int>(indj);
                   // auto cvalues = makeCArray<double>(values);
@@ -157,8 +212,20 @@ void ExportSparseMatrix(py::module m)
     .def_static("CreateFromElmat",
                 [] (py::list coldnums, py::list rowdnums, py::list elmats, size_t h, size_t w)
                 {
+                  PyCheckDim(h, "h"); PyCheckDim(w, "w");
+                  CheckAllocationSize (h+1, 2*sizeof(size_t), "SparseMatrix");
+                  PyCheckSize(py::len(rowdnums), py::len(coldnums), "row_ind length");
+                  PyCheckSize(py::len(elmats), py::len(coldnums), "matrices length");
                   auto cdnums1 = makeCTable<int>(coldnums);
                   auto rdnums1 = makeCTable<int>(rowdnums);
+                  for (size_t i = 0; i < cdnums1.Size(); i++)
+                    {
+                      const Matrix<double> & m = py::cast<const Matrix<double>&> (elmats[i]);
+                      PyCheckSize(m.Height(), cdnums1[i].Size(), "element matrix height");
+                      PyCheckSize(m.Width(), rdnums1[i].Size(), "element matrix width");
+                      for (auto dof : cdnums1[i]) PyCheckIndex(dof, h, "col_ind dof number");
+                      for (auto dof : rdnums1[i]) PyCheckIndex(dof, w, "row_ind dof number");
+                    }
                   auto sparsemat = make_shared<SparseMatrix<double>>(h, w, cdnums1, rdnums1, false);
                   sparsemat->SetZero();
                   auto cdnums = makeCTable<int>(coldnums);
@@ -244,9 +311,14 @@ rows may repeat. Only stored entries are copied (the block's sparsity pattern, s
 )raw_string")
 
     .def("__matmul__", [] (const SparseMatrix<double> & a, const SparseMatrix<double> & b)
-         { return MatMult(a,b); }, py::arg("mat"))
+         {
+           return MatMult(a,b);
+         }, py::arg("mat"))
     .def("__matmul__", [] (const SparseMatrix<std::complex<double>> & a, const SparseMatrix<std::complex<double>> & b)
-         ->shared_ptr<BaseMatrix> { return MatMult(a,b); }, py::arg("mat"))
+         ->shared_ptr<BaseMatrix>
+         {
+           return MatMult(a,b);
+         }, py::arg("mat"))
     .def("__matmul__", [](shared_ptr<SparseMatrix<T>> a, shared_ptr<BaseMatrix> mb)
          ->shared_ptr<BaseMatrix> { return make_shared<ProductMatrix> (a, mb); }, py::arg("mat"))
     ;
@@ -317,7 +389,10 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
 
     m.def("CreateVVector",
           [] (size_t s, bool is_complex, int es) -> shared_ptr<BaseVector>
-          { return CreateBaseVector(s,is_complex, es); },
+          {
+            if (es < 1) throw py::value_error("entrysize must be >= 1");
+            return CreateBaseVector(s,is_complex, es);
+          },
           "size"_a, "complex"_a=false, "entrysize"_a=1);
 
     m.def("CreateParallelVector",
@@ -362,6 +437,8 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
     .def_property_readonly("is_complex", &VecFormat::IsComplex)
     .def_property_readonly("is_parallel", [] (const VecFormat & f) { return bool(f.pardofs); })
     .def_property_readonly("is_device", [] (const VecFormat & f) { return f.device.has_value(); })
+    .def_property_readonly("mixed_precision", [] (const VecFormat & f) { return f.mixedprec; },
+                           "operator format: float and double vectors are both accepted")
     .def_property_readonly("blocks", [] (const VecFormat & f) { return f.blocks; })
     .def("Merge", [] (const VecFormat & a, const VecFormat & b) { return VecFormat::Merge(a, b); })
     .def("WithDefaults", &VecFormat::WithDefaults)
@@ -383,8 +460,12 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
                                                  py::dynamic_attr(), // add dynamic attributes
                                                  py::buffer_protocol()
       )
-    .def(py::init([] (size_t s, bool is_complex, int es) -> shared_ptr<BaseVector>
-                  { return CreateBaseVector(s,is_complex, es); }),
+    .def(py::init([] (py::ssize_t s, bool is_complex, int es) -> shared_ptr<BaseVector>
+                  {
+                    if (s < 0) throw py::value_error("size must be >= 0");
+                    if (es < 1) throw py::value_error("entrysize must be >= 1");
+                    return CreateBaseVector(s,is_complex, es);
+                  }),
          "size"_a, "complex"_a=false, "entrysize"_a=1)
     .def(py::init([] (DynamicVectorExpression expr)
                   { cout << IM(5) << "experimental: vector from expression" << endl;
@@ -446,7 +527,8 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
                       if (state[1].cast<bool>())
                         {
                           // create basevector with owning pointer and afterwards assign it to mem
-                          auto bptr = make_shared<S_BaseVectorPtr<Complex>>(0, state[2].cast<size_t>());
+                          // the state stores the entry size in doubles
+                          auto bptr = make_shared<S_BaseVectorPtr<Complex>>(0, state[2].cast<size_t>()/2);
                           bptr->AssignMemory(state[0].cast<size_t>(), mv.Ptr());
                           return bptr;
                         }
@@ -477,6 +559,8 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
 
     .def("CreateVectors", [] (BaseVector & self, int num)
          {
+           if (num < 0) throw py::value_error("num must be >= 0");
+           CheckAllocationSize (num, VectorBytes(self), "CreateVectors");
            std::vector<shared_ptr<BaseVector>> vecs;
            for ([[maybe_unused]] auto i : Range(num))
              vecs.push_back(self.CreateVector());
@@ -578,10 +662,12 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
       }, py::arg("inds"), "Return values at given position" )
     .def("__getitem__", [](BaseVector& self, IntRange range)
          {
+           PyCheckRange(range, self.Size());
            return shared_ptr<BaseVector>(self.Range(range));
          })
     .def("__getitem__", [](BaseVector& self, DofRange range)
          {
+           PyCheckRange(range, self.Size());
            return shared_ptr<BaseVector>(self.Range(range));
          })
     .def("__setitem__", [](BaseVector & self,  int ind, double d )
@@ -633,18 +719,22 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
       }, py::arg("inds"), py::arg("vec") )
     .def("__setitem__", [](BaseVector & self, DofRange range, DynamicVectorExpression expr)
       {
+        PyCheckRange(range, self.Size());
         expr.AssignTo (1, self.Range(range));
       }, py::arg("inds"), py::arg("vec") )    
     .def("__setitem__", [](BaseVector & self,  IntRange range, double d )
       {
+        PyCheckRange(range, self.Size());
         self.Range(range) = d;
       }, py::arg("range"), py::arg("value"), "Set value for range of indices" )
     .def("__setitem__", [](BaseVector & self,  IntRange range, Complex z )
       {
+        PyCheckRange(range, self.Size());
         self.Range(range) = z;
       }, py::arg("range"), py::arg("value"), "Set value for range of indices" )
     .def("__setitem__", [](BaseVector & self, IntRange range, shared_ptr<BaseVector> v )
       {
+        PyCheckRange(range, self.Size());
         self.Range(range) = *v;
       }, py::arg("range"), py::arg("vec") )
     .def("__setitem__", [](BaseVector & self,  int ind, FlatVector<double> & v )
@@ -653,9 +743,17 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
           if (ind < 0 || ind >= self.Size())
             throw py::index_error();
           if( self.IsComplex() )
-            self.SV<Complex>()(ind) = v;
+            {
+              auto e = self.SV<Complex>()(ind);
+              PyCheckSize (v.Size(), e.Size(), "vector size");
+              e = v;
+            }
           else
-            self.SV<double>()(ind) = v;
+            {
+              auto e = self.SV<double>()(ind);
+              PyCheckSize (v.Size(), e.Size(), "vector size");
+              e = v;
+            }
       }, py::arg("ind"), py::arg("vec") )
     .def("__setitem__", [](BaseVector & self,  int ind, FlatVector<Complex> & v )
       {
@@ -663,22 +761,29 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
           if (ind < 0 || ind >= self.Size())
             throw py::index_error();
           if( self.IsComplex() )
-            self.SV<Complex>()(ind) = v;
+            {
+              auto e = self.SV<Complex>()(ind);
+              PyCheckSize (v.Size(), e.Size(), "vector size");
+              e = v;
+            }
           else
             throw py::index_error("cannot assign complex values to real vector");
       }, py::arg("ind"), py::arg("vec") )
     .def("__setitem__", [](BaseVector & self, shared_ptr<BitArray> mask, BaseVector & other)
          {
+           PyCheckSize(mask->Size(), self.Size(), "mask size");
+           PyCheckSize(other.Size(), self.Size(), "vector size");
            Projector p(mask, true);
            Projector pnot(mask, false);
            pnot.Project (self);
            self += p * other;
-         })
+         }, py::arg("mask").none(false), py::arg("vec"))
     .def("__setitem__", [](BaseVector & self, shared_ptr<BitArray> mask, double value)
          {
+           PyCheckSize(mask->Size(), self.Size(), "mask size");
            Projector p(mask, true);
            p.SetValues (self, value);
-         })
+         }, py::arg("mask").none(false), py::arg("value"))
     .def("__iadd__", [](BaseVector & self,  BaseVector & other) -> BaseVector& { self += other; return self;}, py::arg("vec"))
     .def("__iadd__", [](BaseVector & self,  DynamicVectorExpression & other) -> BaseVector& { other.AddTo(1, self); return self;}, py::arg("vec"))
     .def("__isub__", [](BaseVector & self,  BaseVector & other) -> BaseVector& { self -= other; return self;}, py::arg("vec"))
@@ -736,6 +841,7 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
     .def("Norm",  [](BaseVector & self) { return self.L2Norm(); }, "Calculate Norm")
     .def("Range", [](BaseVector & self, int from, int to) -> shared_ptr<BaseVector>
                                    {
+                                     PyCheckRange(IntRange(from, to), self.Size());
                                      return shared_ptr<BaseVector>(self.Range(from,to));
                                    }, py::arg("from"), py::arg("to"), "Return values from given range")
     .def("FV", [] (BaseVector & self)
@@ -747,6 +853,10 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
                                 }, py::keep_alive<0,1>())
     .def("Reshape", [] (BaseVector & self, size_t w)
          {
+           if (w < 1 || self.Size() % w != 0)
+             throw py::value_error("width must be >= 1 and divide the vector size");
+           if (self.IsComplex())
+             throw py::value_error("Reshape: complex vectors not supported");
            size_t h = self.Size()/w;
            return FlatMatrix<> (h, w, &self.FV<double>()(0));
          }, py::arg("width"))
@@ -788,7 +898,7 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
                        return make_shared<BlockVector> (v2);
                      }), py::arg("vecs"), "Makes BlockVector by given array of vectors")
     
-    .def("__getitem__", [](BlockVector & self, int ind) { return self[ind]; }, py::arg("ind"), "Return block at given position")
+    .def("__getitem__", [](BlockVector & self, int ind) { return self[PyWrapIndex(ind, self.NBlocks())]; }, py::arg("ind"), "Return block at given position")
     .def_property_readonly ("nblocks", [](const BlockVector & self) 
 			    { return self.NBlocks(); },
                             "number of blocks in BlockVector")
@@ -799,10 +909,16 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
     .def("__rmul__", [] (shared_ptr<MultiVectorExpr> a, Complex scal) { return scal*a; })
     .def("Scale", [](shared_ptr<MultiVectorExpr> e, Vector<double> v)
          -> shared_ptr<MultiVectorExpr>
-         { return make_shared<ScaledMultiVectorExpr<double>> (e, v); })
+         {
+           PyCheckSize(v.Size(), e->Size(), "scale vector size");
+           return make_shared<ScaledMultiVectorExpr<double>> (e, v);
+         })
     .def("Scale", [](shared_ptr<MultiVectorExpr> e, Vector<Complex> v)
          -> shared_ptr<MultiVectorExpr>
-         { return make_shared<ScaledMultiVectorExpr<Complex>> (e, v); })
+         {
+           PyCheckSize(v.Size(), e->Size(), "scale vector size");
+           return make_shared<ScaledMultiVectorExpr<Complex>> (e, v);
+         })
     .def("__add__", [](shared_ptr<MultiVectorExpr> e1, shared_ptr<MultiVectorExpr> e2)
          { return e1+e2; })
     .def("__neg__", [](shared_ptr<MultiVectorExpr> e1)
@@ -823,16 +939,18 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
 
   py::class_<MultiVector, MultiVectorExpr, shared_ptr<MultiVector>> (m, "MultiVector")
     .def(py::init<>([] (shared_ptr<BaseVector> bv, size_t cnt) {
+          if (!bv) throw py::type_error ("MultiVector needs a reference vector");
+          CheckAllocationSize (cnt, VectorBytes(*bv), "MultiVector");
           return bv->CreateMultiVector(cnt); } ))
-    .def(py::init<size_t,size_t,bool>())
+    .def(py::init<>([] (size_t size, size_t cnt, bool is_complex) {
+          CheckAllocationSize (size, is_complex ? sizeof(Complex) : sizeof(double), "MultiVector");
+          CheckAllocationSize (cnt, size * (is_complex ? sizeof(Complex) : sizeof(double)) + 128, "MultiVector");
+          return make_shared<MultiVector> (size, cnt, is_complex); }))
     .def("__len__", &MultiVector::Size)
     .def("__getitem__",
          [](MultiVector & self, int ind )
          {
-           if (ind < 0) ind+=self.Size();
-           if (ind < 0 || ind >= self.Size()) 
-             throw py::index_error();
-           return self[ind];
+           return self[PyWrapIndex(ind, self.Size())];
          })
     .def("__getitem__", [](MultiVector & self, py::slice inds) {
         auto [start, step, n] = InitSlice (inds, self.Size());
@@ -840,11 +958,14 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
           throw Exception ("slices with non-unit distance not allowed");
         return shared_ptr<MultiVector>(self.Range(IntRange(start, start+n)));
       })
-    .def("__getitem__", [](MultiVector & self, const Array<int> & inds) {
+    .def("__getitem__", [](MultiVector & self, const Array<int> & ainds) {
+        Array<int> inds(ainds);
+        for (auto & i : inds) i = PyWrapIndex(i, self.Size());
         return shared_ptr<MultiVector>(self.SubSet(inds));
       })
     .def("__setitem__", [](MultiVector & x, int nr, DynamicVectorExpression & expr)
         {
+          nr = PyWrapIndex(nr, x.Size());
           if( !x.IsComplex() )
               expr.AssignTo (1, *x[nr]);
           else
@@ -852,10 +973,12 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
         })
     .def("__setitem__", [](MultiVector & x, int nr, double val)
         {
+          nr = PyWrapIndex(nr, x.Size());
           *x[nr] = val;
         })
     .def("__setitem__", [](MultiVector & x, int nr, Complex val)
         {
+          nr = PyWrapIndex(nr, x.Size());
           *x[nr] = val;
         })
     
@@ -869,11 +992,13 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
           auto [start, step, n] = InitSlice (inds, self.Size());
           if (step != 1)
             throw Exception ("slices with non-unit distance not allowed");
+          PyCheckSize(v2.Size(), n, "multivector size");
           auto selfr = self.Range(IntRange(start, start+n));
           Vector<> ones(n); ones = 1;
           v2.AssignTo (ones, *selfr);
       })
     .def("__setitem__", [](MultiVector & self, std::vector<int> inds, MultiVector & v2) {
+        for (auto & i : inds) i = PyWrapIndex(i, self.Size());
         auto selfr = self.SubSet(ArrayFromVector(inds));
         *selfr = v2; })
         /*
@@ -881,6 +1006,7 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
       })
         */
     .def("__setitem__", [](MultiVector & self, std::vector<int> inds, const MultiVectorExpr & v2) {
+        for (auto & i : inds) i = PyWrapIndex(i, self.Size());
         auto selfr = self.SubSet(ArrayFromVector(inds));
         *selfr = v2; })
     .def("__getitem__", [](MultiVector & self, std::tuple<py::slice,py::slice> ind) -> shared_ptr<MultiVector>
@@ -897,9 +1023,21 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
 	 })
 
     .def(py::pickle([](const MultiVector & mv)
-                    { return py::make_tuple(makePyTuple(ArrayObject(mv))); },
+                    {
+                      py::object ref = mv.Size() ? py::none() : py::cast(mv.RefVec());
+                      return py::make_tuple(makePyTuple(ArrayObject(mv)), ref);
+                    },
                     [](py::tuple state)
-                    { return make_shared<MultiVector>(makeCArray<shared_ptr<BaseVector>>(state[0])); }))
+                    {
+                      auto vecs = makeCArray<shared_ptr<BaseVector>>(state[0]);
+                      if (vecs.Size() == 0)
+                        {
+                          if (state.size() < 2 || state[1].is_none())
+                            throw py::value_error("cannot unpickle empty MultiVector without reference vector");
+                          return make_shared<MultiVector>(state[1].cast<shared_ptr<BaseVector>>(), 0);
+                        }
+                      return make_shared<MultiVector>(vecs);
+                    }))
                     
     .def_property("data",
                   [](shared_ptr<MultiVector> self)
@@ -908,9 +1046,14 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
                   { *self = v2; })
     .def("Expand", &MultiVector::Extend, "deprecated, use Extend instead")
     .def("Extend", &MultiVector::Extend)
-    .def("Append", &MultiVector::Append)
+    .def("Append", [](MultiVector & x, shared_ptr<BaseVector> v)
+         {
+           if (x.RefVec()) PyCheckSize(v->Size(), x.RefVec()->Size(), "vector size");
+           x.Append(v);
+         })
     .def("AppendOrthogonalize", [](MultiVector & mv, shared_ptr<BaseVector> v, BaseMatrix * ip, bool parallel, int iterations)
          {
+           if (mv.RefVec()) PyCheckSize(v->Size(), mv.RefVec()->Size(), "vector size");
            if (!mv.IsComplex())
              return py::cast(mv.T_AppendOrthogonalize<double>(v, ip, parallel, iterations));
            else
@@ -920,15 +1063,22 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
          "assumes that existing vectors are orthogonal, and orthogonalize new vector against existing vectors")
     .def("Replace", [](MultiVector & x, int ind, shared_ptr<BaseVector> v2)
          {
+           ind = PyWrapIndex(ind, x.Size());
+           PyCheckSize(v2->Size(), x.RefVec()->Size(), "vector size");
            x.Replace(ind, v2);
          }, py::arg("ind"), py::arg("v2"))
     .def("Replace", [](MultiVector & x, std::vector<int> inds, MultiVector & v2)
          {
+           PyCheckSize(v2.Size(), inds.size(), "multivector size");
+           for (auto & i : inds) i = PyWrapIndex(i, x.Size());
+           if (inds.size() && v2.RefVec()->Size() != x.RefVec()->Size())
+             throw py::value_error("vector size mismatch");
            for (size_t i = 0; i < inds.size(); i++)
              x.Replace(inds[i], v2[i]);
          }, py::arg("inds"), py::arg("mv2"))
     .def("InnerProduct", [](MultiVector & x, MultiVector & y, bool conjugate)
         { 
+          CheckMVCompat(x, y);
           if( !x.IsComplex() )
             return py::cast(x.InnerProductD(y));
           else
@@ -936,6 +1086,7 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
         }, py::arg("other"), py::arg("conjugate")=py::cast(true))
     .def("InnerProduct", [](MultiVector & x, BaseVector & y, bool conjugate)
         { 
+          CheckMVCompat(x, y);
           if( !x.IsComplex() )
             return py::cast(x.InnerProductD(y));
           else
@@ -944,6 +1095,7 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
 
     .def("InnerProduct", [](MultiVector & x, MultiVectorExpr & y, bool conjugate)
         { 
+          CheckMVCompat(x, *y.CreateVector());
           if( !x.IsComplex() )
             return py::cast(x.InnerProductD(y));
           else
@@ -964,10 +1116,12 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
          }, py::arg("ipmat")=nullptr,
          "Orthogonalize vectors (modified Gram-Schmidt with ipmat, block-recursive Gram-Schmidt without), returns the R-factor of the QR decomposition")
     .def("__mul__", [](shared_ptr<MultiVector> x, Vector<double> a) 
-         { // cout << "in double __mul__" << endl;
+         {
+           PyCheckSize(a.Size(), x->Size(), "vector length");
            return DynamicVectorExpression(make_shared<MultiVecAxpyExpr<double>>(a, x)); })
     .def("__mul__", [](shared_ptr<MultiVector> x, Vector<Complex> a) 
-         { // cout << "in complex __mul__" << endl;
+         {
+           PyCheckSize(a.Size(), x->Size(), "vector length");
            return DynamicVectorExpression(make_shared<MultiVecAxpyExpr<Complex>>(a, x)); })
 
     .def("__mul__", [](shared_ptr<MultiVector> x, Matrix<double> a)
@@ -1204,26 +1358,28 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
             return shared_ptr<BaseVector>(self.CreateRowVector());
         }, py::arg("colvector")=false )
     
-    .def("AsVector", [] (BM & m)
+    .def("AsVector", [] (shared_ptr<BM> m)
                                       {
-                                        return shared_ptr<BaseVector> (&m.AsVector(), NOOP_Deleter);
+                                        return shared_ptr<BaseVector> (&m->AsVector(), [m](BaseVector*) { });
                                       }, "Interprets the matrix values as a vector")
 
-    .def("Mult",         [](BaseMatrix &m, BaseVector &x, BaseVector &y) { m.Mult(x, y); }, py::call_guard<py::gil_scoped_release>(), py::arg("x"), py::arg("y"))
-    .def("MultAdd",      [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { m.MultAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
-    .def("MultTrans",    [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { y=0; m.MultTransAdd (1.0, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
-    .def("MultTransAdd",  [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { m.MultTransAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("Mult",         [](BaseMatrix &m, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y); m.Mult(x, y); }, py::call_guard<py::gil_scoped_release>(), py::arg("x"), py::arg("y"))
+    .def("MultAdd",      [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y); m.MultAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("MultTrans",    [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y, true); y=0; m.MultTransAdd (1.0, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("MultTransAdd",  [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y, true); m.MultTransAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
     .def("MultScale",    [](BaseMatrix &m, double s, BaseVector &x, BaseVector &y)
           {
+              m.CheckFormats(x, y);
               m.Mult (x,y);
               if(s!=1.0)
                   y *= s;
           }, py::arg("value"), py::arg("x"), py::arg("y") , py::call_guard<py::gil_scoped_release>())
-    .def("MultAdd",      [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { m.MultAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
-    .def("MultTrans",    [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { y=0; m.MultTransAdd (1.0, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
-    .def("MultTransAdd",  [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { m.MultTransAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("MultAdd",      [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y, false, s.imag() != 0); m.MultAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("MultTrans",    [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y, true); y=0; m.MultTransAdd (1.0, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
+    .def("MultTransAdd",  [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y) { m.CheckFormats(x, y, true, s.imag() != 0); m.MultTransAdd (s, x, y); }, py::arg("value"), py::arg("x"), py::arg("y"), py::call_guard<py::gil_scoped_release>())
     .def("MultScale",    [](BaseMatrix &m, Complex s, BaseVector &x, BaseVector &y)
           {
+              m.CheckFormats(x, y, false, s.imag() != 0);
               m.Mult (x,y);
               if(s!=1.0)
                   y *= s;
@@ -1238,6 +1394,10 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
     .def("Inverse", [](BM &m, shared_ptr<BitArray> freedofs,
                        std::variant<std::monostate,string,py::object> inverse, std::optional<Flags> flags)
     {
+      if (m.Height() != m.Width())
+        throw py::value_error("Inverse: matrix is not square");
+      if (freedofs && freedofs->Size() < m.Height())
+        throw py::value_error("freedofs size is " + ToString(freedofs->Size()) + ", needs at least " + ToString(m.Height()));
       if (string * invstr = get_if<string>(&inverse))
         if (*invstr != "")
           {
@@ -1248,8 +1408,12 @@ void NGS_DLL_HEADER ExportNgla(py::module &m) {
       if (py::object * invobj = get_if<py::object>(&inverse))
         {
           // stored in the matrix, which may be deleted without holding the gil
-          shared_ptr<py::object> pyfunc(new py::object(*invobj),
-                                        [](py::object * f) { py::gil_scoped_acquire acq; delete f; });
+          shared_ptr<py::object> pyfunc;
+          {
+            py::gil_scoped_acquire acq;   // refcount of the copy
+            pyfunc = shared_ptr<py::object>(new py::object(*invobj),
+                                            [](py::object * f) { py::gil_scoped_acquire acq; delete f; });
+          }
           BaseMatrix::T_INVCREATOR func =
             [pyfunc](shared_ptr<BaseMatrix> mat, shared_ptr<BitArray> subset, shared_ptr<const Array<int>>) -> shared_ptr<BaseMatrix>
             {
@@ -1336,6 +1500,7 @@ flags : dict
       { return mat->IsComplex() ? py::dtype::of<Complex>() : py::dtype::of<double>(); })
     .def("matvec", [](shared_ptr<BM> mat, shared_ptr<BaseVector> x) -> shared_ptr<BaseVector>
          {
+           mat->CheckFormats(*x, nullptr);
            return mat->Evaluate(*x);
            /*
            shared_ptr<BaseVector> y = mat->CreateColVector();
@@ -1345,6 +1510,7 @@ flags : dict
          })
     .def("rmatvec", [](shared_ptr<BM> mat, shared_ptr<BaseVector> x) -> shared_ptr<BaseVector>
          {
+           mat->CheckFormats(*x, nullptr, true);
            return mat->EvaluateTrans(*x);
            /*
            shared_ptr<BaseVector> y = mat->CreateRowVector();
@@ -1671,6 +1837,8 @@ flags : dict
     .def("CreateSmoother", [](shared_ptr<BaseSparseMatrix> m, shared_ptr<BitArray> ba,
                               bool GS) 
          {
+           if (ba && ba->Size() < m->Height())
+             throw py::value_error("freedofs size is " + ToString(ba->Size()) + ", needs at least " + ToString(m->Height()));
            if (GS) {
              auto pre = make_shared<SymmetricGaussSeidelPrecond>(m, ba);
              py::gil_scoped_acquire acq;
@@ -1713,6 +1881,11 @@ flags : dict
                    row[j++] = val.cast<int>();
                }
            }
+           if (m->Height() != m->Width())
+             throw py::value_error("CreateBlockSmoother: matrix is not square");
+           for (size_t i = 0; i < blocktable->Size(); i++)
+             for (auto dof : (*blocktable)[i])
+               PyCheckIndex(dof, m->Height(), "dof number");
            if (GS)
              return py::cast(make_shared<SymmetricBlockGaussSeidelPrecond>(m, blocktable));  
            else
@@ -1762,6 +1935,17 @@ flags : dict
                      {
                        auto rdofs = makeCTable<int> (pyrdofs);
                        auto cdofs = makeCTable<int> (pycdofs);
+                       PyCheckSize(cdofs.Size(), rdofs.Size(), "number of col_ind rows");
+                       for (size_t i = 0; i < cdofs.Size(); i++)
+                         {
+                           PyCheckSize(cdofs[i].Size(), mat.Height(), "col_ind row length");
+                           for (auto dof : cdofs[i]) PyCheckIndex(dof, h, "col_ind dof number");
+                         }
+                       for (size_t i = 0; i < rdofs.Size(); i++)
+                         {
+                           PyCheckSize(rdofs[i].Size(), mat.Width(), "row_ind row length");
+                           for (auto dof : rdofs[i]) PyCheckIndex(dof, w, "row_ind dof number");
+                         }
                        
                        return make_shared<ConstantElementByElementMatrix<double>> (h, w, mat,
                                                                            std::move(cdofs), std::move(rdofs));
@@ -1776,10 +1960,16 @@ flags : dict
   m.def("ChebyshevIteration", [](shared_ptr<BaseMatrix> mat, shared_ptr<BaseMatrix> pre,
 				 int steps, double lambda_min, double lambda_max)
 	-> shared_ptr<BaseMatrix> {
-	  auto cheb = make_shared<ChebyshevIteration>(*mat, *pre, steps);
+	  struct HoldCheb : ChebyshevIteration
+	  {
+	    shared_ptr<BaseMatrix> hmat, hpre;
+	    HoldCheb (shared_ptr<BaseMatrix> m, shared_ptr<BaseMatrix> p, int st)
+	      : ChebyshevIteration(*m, *p, st), hmat(m), hpre(p) { }
+	  };
+	  auto cheb = make_shared<HoldCheb>(mat, pre, steps);
 	  cheb->SetBounds(lambda_min, lambda_max);
 	  return cheb;
-	}, py::arg("mat") = nullptr, py::arg("pre") = nullptr,
+	}, py::arg("mat"), py::arg("pre"),
 	py::arg("steps") = 3, py::arg("lam_min") = 1, py::arg("lam_max") = 1);
   
   py::class_<BlockTridiagonalInverse, BaseMatrix, shared_ptr<BlockTridiagonalInverse>>
@@ -1821,7 +2011,7 @@ flags : dict
     ;
 
   py::class_<BlockMatrix, BaseMatrix, shared_ptr<BlockMatrix>> (m, "BlockMatrix")
-    .def(py::init<> ([] (vector<vector<shared_ptr<BaseMatrix>>> mats)
+    .def(py::init<> ([] (vector<vector<OptPtr<BaseMatrix>>> mats)
                      {
                        Array<Array<shared_ptr<BaseMatrix>>> m2;
                        for (auto mrow : mats)
@@ -1836,8 +2026,8 @@ flags : dict
         if (py::len(inds) != 2)
           throw Exception ("BlockMatrix needs two indices to access block");
 
-        int row = inds[0].cast<int>();
-        int col = inds[1].cast<int>();
+        int row = PyCheckIndex(inds[0].cast<int>(), self.BlockRows(), "block row");
+        int col = PyCheckIndex(inds[1].cast<int>(), self.BlockCols(), "block column");
         return self(row,col); 
       }, py::arg("inds"), "Return value at given position")
     .def_property_readonly("row_nblocks", [](BlockMatrix & mat) { return mat.BlockRows(); })
@@ -1991,7 +2181,7 @@ flags : dict
      "block Jacobi and block Gauss-Seidel smoothing")
     .def("Smooth", [](BaseBlockJacobiPrecond & jac, BaseVector & x, const BaseVector & b,
                        int steps, shared_ptr<BitArray> patches)
-         { jac.GSSmooth (x, b, steps, patches); },
+         { jac.CheckFormats(b, x); jac.GSSmooth (x, b, steps, patches); },
          py::call_guard<py::gil_scoped_release>(),
          py::arg("x"), py::arg("b"), py::arg("steps")=1, py::arg("patches")=shared_ptr<BitArray>(),
          "performs steps block-Gauss-Seidel iterations for the linear system A x = b.\n"
@@ -1999,7 +2189,7 @@ flags : dict
          "only the marked blocks are updated; all other blocks are left untouched.")
     .def("SmoothBack", [](BaseBlockJacobiPrecond & jac, BaseVector & x, const BaseVector & b,
                            int steps, shared_ptr<BitArray> patches)
-         { jac.GSSmoothBack (x, b, steps, patches); },
+         { jac.CheckFormats(b, x); jac.GSSmoothBack (x, b, steps, patches); },
          py::call_guard<py::gil_scoped_release>(),
          py::arg("x"), py::arg("b"), py::arg("steps")=1, py::arg("patches")=shared_ptr<BitArray>(),
          "performs steps block-Gauss-Seidel iterations for the linear system A x = b in reverse order.\n"
@@ -2010,10 +2200,11 @@ flags : dict
     (m, "Smoother",
      "Jacobi and Gauss-Seidel smoothing")
     .def("Smooth", [&](BaseJacobiPrecond & jac, BaseVector & x, BaseVector & b, int steps)
-    { jac.GSSmooth (x, b, steps); }, py::call_guard<py::gil_scoped_release>(),
+    { jac.CheckFormats(b, x); jac.GSSmooth (x, b, steps); }, py::call_guard<py::gil_scoped_release>(),
       py::arg("x"), py::arg("b"), py::arg("steps")=1, 
          "performs one step Gauss-Seidel iteration for the linear system A x = b")
-    .def("SmoothBack", &BaseJacobiPrecond::GSSmoothBack,
+    .def("SmoothBack", [](BaseJacobiPrecond & jac, BaseVector & x, const BaseVector & b, int steps)
+         { jac.CheckFormats(b, x); jac.GSSmoothBack (x, b, steps); },
          py::arg("x"), py::arg("b"), py::arg("steps")=1,
          py::call_guard<py::gil_scoped_release>(),
          "performs one step Gauss-Seidel iteration for the linear system A x = b in reverse order")
@@ -2024,9 +2215,11 @@ flags : dict
 
   py::class_<BaseMSMPrecond, shared_ptr<BaseMSMPrecond>, BaseMatrix>
     (m, "MSMPrecond", "smoother with forward and backward sweeps")
-    .def("Smooth", &BaseMSMPrecond::Smooth, py::call_guard<py::gil_scoped_release>(),
+    .def("Smooth", [](BaseMSMPrecond & self, BaseVector & x, const BaseVector & b, int steps)
+         { self.CheckFormats(b, x); self.Smooth(x, b, steps); }, py::call_guard<py::gil_scoped_release>(),
          py::arg("x"), py::arg("b"), py::arg("steps")=1)
-    .def("SmoothBack", &BaseMSMPrecond::SmoothBack, py::call_guard<py::gil_scoped_release>(),
+    .def("SmoothBack", [](BaseMSMPrecond & self, BaseVector & x, const BaseVector & b, int steps)
+         { self.CheckFormats(b, x); self.SmoothBack(x, b, steps); }, py::call_guard<py::gil_scoped_release>(),
          py::arg("x"), py::arg("b"), py::arg("steps")=1)
     ;
   py::class_<DeviceBlockGaussSeidel<double>, shared_ptr<DeviceBlockGaussSeidel<double>>, BaseMSMPrecond>
@@ -2041,6 +2234,7 @@ flags : dict
   sparse_fact_cls
     .def("Smooth", [] (SparseFactorization & self, BaseVector & u, BaseVector & y)
          {
+           self.CheckFormats(y, u);
            self.Smooth (u, y /* this is not needed */, y);
          }, py::call_guard<py::gil_scoped_release>(),
          "perform smoothing step (needs non-symmetric storage so symmetric sparse matrix)")
@@ -2135,11 +2329,28 @@ flags : dict
       ;
 
   m.def("RegisterInverseType", [](const string &name, py::object creator) {
+    // released at interpreter exit, before the static registry dies
+    struct Holder { py::object obj; };
+    static vector<shared_ptr<Holder>> holders;
+    static bool atexit_set = false;
+    if (!atexit_set)
+      {
+        atexit_set = true;
+        py::module_::import("atexit").attr("register")
+          (py::cpp_function([]() { for (auto & h : holders) h->obj = py::object(); }));
+      }
+    auto holder = make_shared<Holder>();
+    holder->obj = creator;
+    holders.push_back(holder);
     BaseMatrix::RegisterInverseCreator(
-        name, [creator](shared_ptr<BaseMatrix> mat, shared_ptr<BitArray> freedofs,
+        name, [holder](shared_ptr<BaseMatrix> mat, shared_ptr<BitArray> freedofs,
                   shared_ptr<const Array<int>> cluster) {
           py::gil_scoped_acquire gil;
-          auto obj = creator(mat);
+          if (!holder->obj)
+            throw Exception("inverse type creator is no longer available");
+          py::object obj = holder->obj(mat);
+          if (!py::isinstance<SparseFactorizationInterface>(obj))
+            throw Exception("inverse type creator must return a SparseFactorizationInterface");
           auto sf = py::cast<shared_ptr<SparseFactorizationInterface>>(obj);
           sf->SetSubset(freedofs, cluster);
           sf->Update();
@@ -2167,16 +2378,19 @@ flags : dict
   
   py::class_<Projector, shared_ptr<Projector>, BaseMatrix> (m, "Projector")
     .def(py::init<shared_ptr<BitArray>,bool>(),
-         py::arg("mask"), py::arg("range"),
+         py::arg("mask").none(false), py::arg("range"),
          "Linear operator projecting to true/false bits of BitArray mask, depending on argument range")
     .def("Project", [](const Projector & proj, shared_ptr<BaseVector> v)
          {
+           PyCheckSize(v->Size(), proj.Mask()->Size(), "vector size");
            proj.Project(*v);
            return v;
          },
          "project vector inline")
     .def("Project", [](const Projector & proj, shared_ptr<MultiVector> mv)
          {
+           for (auto i : Range(*mv))
+             PyCheckSize((*mv)[i]->Size(), proj.Mask()->Size(), "vector size");
            for (auto i : Range(*mv))
              proj.Project(*(*mv)[i]);
            return mv;
@@ -2213,14 +2427,20 @@ flags : dict
   
   py::class_<ngla::IdentityMatrix, shared_ptr<ngla::IdentityMatrix>, BaseMatrix> (m, "IdentityMatrix")
     .def(py::init<>())
-    .def(py::init<size_t, bool>(),
+    .def(py::init([](size_t size, bool is_complex)
+                  {
+                    PyCheckDim(size, "size");
+                    return make_shared<ngla::IdentityMatrix>(size, is_complex);
+                  }),
          py::arg("size"), py::arg("complex")=false)
     ;
 
   py::class_<ngla::DiagonalMatrix<>, shared_ptr<ngla::DiagonalMatrix<>>, BaseMatrix> (m, "DiagonalMatrix")
     .def(py::init([](shared_ptr<BaseVector> vec)
                   {
-                    return make_shared<DiagonalMatrix<double>> (dynamic_pointer_cast<VVector<double>>(vec));
+                    auto dvec = dynamic_pointer_cast<VVector<double>>(vec);
+                    if (!dvec) throw py::type_error("DiagonalMatrix: expected a real VVector");
+                    return make_shared<DiagonalMatrix<double>> (dvec);
                   }))
     ;
 
@@ -2232,6 +2452,9 @@ flags : dict
   py::class_<PermutationMatrix, shared_ptr<PermutationMatrix>, BaseMatrix> (m, "PermutationMatrix")
     .def(py::init([](size_t w, std::vector<size_t> ind)
                   {
+                    for (auto i : ind)
+                      if (i != size_t(-1))   // row without source, stays zero
+                        PyCheckIndex(i, w, "index");
                     Array<size_t> inda(ind.size());
                     for (size_t i = 0; i < inda.Size(); i++)
                       inda[i] = ind[i];
@@ -2241,7 +2464,11 @@ flags : dict
     ;
   
   py::class_<Embedding, shared_ptr<Embedding>, BaseMatrix> (m, "Embedding")
-    .def(py::init<size_t, IntRange, bool>(),
+    .def(py::init([](size_t height, IntRange range, bool is_complex)
+                  {
+                    PyCheckRange(range, height);
+                    return make_shared<Embedding>(height, range, is_complex);
+                  }),
          py::arg("height"), py::arg("range"), py::arg("complex")=false,
          "Linear operator embedding a shorter vector into a longer vector")
     /*
@@ -2274,7 +2501,7 @@ flags : dict
     .def("SetAbsolutePrecision", &KrylovSpaceSolver::SetAbsolutePrecision)
     ;
 
-  m.def("CGSolver", [](shared_ptr<BaseMatrix> mat, shared_ptr<BaseMatrix> pre,
+  m.def("CGSolver", [](shared_ptr<BaseMatrix> mat, OptPtr<BaseMatrix> pre,
                        bool iscomplex, bool printrates,
                        double precision, int maxsteps, bool conjugate, optional<int> maxiter)
         {
@@ -2324,7 +2551,7 @@ maxsteps : int
 )raw_string"))
     ;
 
-  m.def("GMRESSolver", [](shared_ptr<BaseMatrix> mat, shared_ptr<BaseMatrix> pre,
+  m.def("GMRESSolver", [](shared_ptr<BaseMatrix> mat, OptPtr<BaseMatrix> pre,
                           bool printrates, 
                           double precision, int maxsteps)
         {
@@ -2382,7 +2609,7 @@ maxsteps : int
   py::class_<QMRSolver<Complex>, shared_ptr<QMRSolver<Complex>>, BaseMatrix> (m, "QMRSolverC")
     ;
 
-  m.def("QMRSolver", [](shared_ptr<BaseMatrix> mat, shared_ptr<BaseMatrix> pre,
+  m.def("QMRSolver", [](shared_ptr<BaseMatrix> mat, OptPtr<BaseMatrix> pre,
                         bool printrates, 
                         double precision, int maxsteps)
         {

@@ -526,17 +526,12 @@ namespace ngsbem
   inline shared_ptr<DifferentialOperator>
   GetEvaluatorForVB (const ProxyFunction & proxy, VorB vb)
   {
-    auto ev = proxy.Evaluator();
-    if (ev && ev->SupportsVB(vb)) return ev;
-    if (vb == BND)
-      if (auto tev = proxy.TraceEvaluator(); tev && tev->SupportsVB(vb)) return tev;
+    if (auto ev = proxy.Evaluator(vb)) return ev;
+    // no Trace() given: take it
+    if (auto tev = proxy.TracedEvaluator(vb); tev && tev->SupportsVB(vb)) return tev;
     if (vb == BBND)
-      {
-        if (auto ttev = proxy.TTraceEvaluator(); ttev && ttev->SupportsVB(vb)) return ttev;
-        // no BBND path existed before, so fail loudly instead of returning an incompatible evaluator
-        throw Exception("BEM potential: trial function has no evaluator on curve elements (BBND); use a space with a curve trace such as HCurl or H1");
-      }
-    return ev;
+      throw Exception("BEM potential: trial function has no evaluator on curve elements (BBND); use a space with a curve trace such as HCurl or H1");
+    return proxy.Evaluator();
   }
 
   inline shared_ptr<DifferentialOperator>
@@ -602,8 +597,22 @@ namespace ngsbem
   inline tuple < shared_ptr<ProxyFunction>, shared_ptr<CoefficientFunction> >
   GetProxyAndFactor (shared_ptr<CoefficientFunction> cf, bool trial, VorB vb = BND)
   {
+    // the operator of the proxy acts on the elements of vb, without facet points
+    auto proxy_context = [vb] (const ProxyFunction & proxy)
+      {
+        CFContext ctx = MakeCFContext (*proxy.GetFESpace()->GetMeshAccess(), CFContext::BILINEAR, vb);
+        ctx.check_proxy = nullptr;
+        return ctx;
+      };
     if (auto proxy = dynamic_pointer_cast<ProxyFunction>(cf))
-      return { proxy, nullptr };
+      {
+        CheckContext (*proxy, proxy_context(*proxy));
+        // the proxy handed on carries the operator for the elements of vb
+        if (auto ev = GetEvaluatorForVB (*proxy, vb); ev != proxy->Evaluator())
+          proxy = make_shared<ProxyFunction> (proxy->GetFESpace(), proxy->IsTestFunction(), proxy->IsComplex(),
+                                              ev);
+        return { proxy, nullptr };
+      }
     
     auto proxylin = CreateProxyLinearization (cf, trial, vb);
     if (proxylin.Size() != 1)
@@ -611,12 +620,15 @@ namespace ngsbem
 
     // return proxylin[0];
     auto [proxy,factor] = proxylin[0];
+    CheckContext (*proxy, proxy_context(*proxy));
+    // the factor is evaluated point-wise on the elements, without userdata
+    CheckContext (*factor, MakeCFContext (*proxy->GetFESpace()->GetMeshAccess(), CFContext::EVALUATE, vb));
 
     auto diffopwith = make_shared<DifferentialOperatorWithFactor> (GetEvaluatorForVB(proxy, vb),
                                                                    factor->Reshape(cf->Dimension(), proxy->Dimension()));
     
     return { make_shared<ProxyFunction> (proxy->GetFESpace(), proxy->IsTestFunction(), proxy->IsComplex(),
-                                         diffopwith, nullptr, nullptr, nullptr, nullptr, nullptr),
+                                         diffopwith),
              nullptr };
 
     // return { proxy, factor->Reshape(cf->Dimension(), proxy->Dimension()) };

@@ -23,6 +23,99 @@ using ngfem::ELEMENT_TYPE;
 #include "gridfunction.hpp"
 #include "linearform.hpp"
 
+// binary input archive that fails cleanly when the data ends early
+class CheckedBinaryInArchive : public BinaryInArchive
+{
+  void Check() { if (!*stream) throw Exception("corrupted archive data (unexpected end)"); }
+  template <typename T> Archive & R (T & v) { BinaryInArchive::operator& (v); Check(); return *this; }
+public:
+  CheckedBinaryInArchive (std::shared_ptr<std::istream> && astream)
+    : BinaryInArchive (std::move(astream)) { }
+  using BinaryInArchive::operator&;
+  Archive & operator & (std::byte & d) override { return R(d); }
+  Archive & operator & (float & d) override { return R(d); }
+  Archive & operator & (double & d) override { return R(d); }
+  Archive & operator & (int & d) override { return R(d); }
+  Archive & operator & (short & d) override { return R(d); }
+  Archive & operator & (long & d) override { return R(d); }
+  Archive & operator & (size_t & d) override { return R(d); }
+  Archive & operator & (unsigned char & d) override { return R(d); }
+  Archive & operator & (bool & d) override { return R(d); }
+  Archive & operator & (std::string & str) override
+  {
+    int len;
+    R(len);
+    if (len < 0) throw Exception("corrupted archive data (negative string length)");
+    str.resize(len);
+    if (len) stream->read(&str[0], len);
+    Check();
+    return *this;
+  }
+  Archive & operator & (char *& str) override
+  {
+    long len;
+    R(len);
+    if (len < -1) throw Exception("corrupted archive data (negative string length)");
+    if (len == -1) { str = nullptr; return *this; }
+    string tmp;
+    tmp.resize(len);
+    if (len) stream->read(&tmp[0], len);
+    Check();
+    str = new char[len+1];
+    memcpy (str, tmp.data(), len);
+    str[len] = '\0';
+    return *this;
+  }
+  Archive & Do (std::byte * d, size_t n) override { BinaryInArchive::Do(d, n); Check(); return *this; }
+  Archive & Do (double * d, size_t n) override { BinaryInArchive::Do(d, n); Check(); return *this; }
+  Archive & Do (int * d, size_t n) override { BinaryInArchive::Do(d, n); Check(); return *this; }
+  Archive & Do (size_t * d, size_t n) override { BinaryInArchive::Do(d, n); Check(); return *this; }
+};
+
+template <int D>
+class MeshlessElementTransformation : public FE_ElementTransformation<D,D>
+{
+public:
+  using FE_ElementTransformation<D,D>::FE_ElementTransformation;
+  bool BelongsToMesh (const void * mesh) const override { return false; }
+};
+
+static void PyCheckInt (int v, int lo, int hi, const char * what)
+{
+  if (v < lo || v > hi)
+    throw py::value_error (string(what) + " must be in [" + ToString(lo) + "," + ToString(hi) + "], got " + ToString(v));
+}
+
+static Array<int> PyReshapeDims (const CoefficientFunction & cf, py::tuple tup)
+{
+  Array<int> dims = makeCArray<int> (tup);
+  int cntm1 = 0;
+  bool has0 = false;
+  size_t prod = 1;
+  for (int d : dims)
+    {
+      if (d == -1) cntm1++;
+      else if (d < 0) throw py::value_error ("negative dimension in shape");
+      else
+        {
+          if (d == 0) has0 = true;
+          prod *= d;
+        }
+    }
+  if (cntm1 > 1)
+    throw py::value_error ("only one -1 allowed in shape");
+  if (cntm1 == 1)
+    {
+      if (has0)
+        throw py::value_error ("shape with -1 and 0 is ambiguous");
+      if (cf.Dimension() % prod != 0)
+        throw py::value_error ("Reshape with -1: dimension " + ToString(cf.Dimension()) + " is not divisible");
+      for (int & d : dims)
+        if (d == -1) d = cf.Dimension() / prod;
+    }
+  return dims;
+}
+
 namespace ngfem
 {
   extern SymbolTable<double> * constant_table_for_FEM;
@@ -30,8 +123,12 @@ namespace ngfem
 
   NGS_DLL_HEADER void ExportStdMathFunctions(py::module &m);
 
+  static shared_ptr<CoefficientFunction> MakeCoefficientOrNull (py::object val);
+
   shared_ptr<CoefficientFunction> MakeCoefficient (py::object val)
   {
+    if (val.is_none())
+      throw std::invalid_argument("None is not a valid CoefficientFunction");
     py::extract<shared_ptr<CoefficientFunction>> ecf(val);
     if (ecf.check()) return ecf();
 
@@ -55,10 +152,13 @@ namespace ngfem
 
     if (py::isinstance<py::list>(val))
       {
+        if (PyErr_WarnEx (PyExc_DeprecationWarning, "CoefficientFunction from a list of region values is deprecated, "
+                          "use mesh.MaterialCF, mesh.BoundaryCF or mesh.RegionCF", 1) < 0)
+          throw py::error_already_set();
         auto el = py::cast<py::list>(val);
         Array<shared_ptr<CoefficientFunction>> cflist(el.size());
         for (int i : Range(cflist.Size()))
-          cflist[i] = MakeCoefficient(el[i]);
+          cflist[i] = MakeCoefficientOrNull(el[i]);
         return MakeDomainWiseCoefficientFunction(std::move(cflist));
       }
 
@@ -72,6 +172,12 @@ namespace ngfem
       }
     // throw std::invalid_argument(string("Cannot make CoefficientFunction from ") + string(py::str(val)) + " of type " + string(py::str(val.get_type())));
     throw std::invalid_argument(string("Cannot make CoefficientFunction from ") + string(py::str(val)) + " of type " + string(py::str(py::type::of(val))));
+  }
+
+  static shared_ptr<CoefficientFunction> MakeCoefficientOrNull (py::object val)
+  {
+    if (val.is_none()) return nullptr;
+    return MakeCoefficient(val);
   }
 
   Array<shared_ptr<CoefficientFunction>> MakeCoefficients (py::object py_coef)
@@ -393,7 +499,10 @@ else_obj : object
   
   m.def("CoordCF", 
         [] (int direction)
-        { return MakeCoordinateCoefficientFunction(direction); }, py::arg("direction"),
+        {
+          if (direction < 0 || direction > 2)
+            throw py::index_error ("direction must be 0, 1 or 2");
+          return MakeCoordinateCoefficientFunction(direction); }, py::arg("direction"),
         docu_string(R"raw_string(
 CoefficientFunction for x, y, z.
 
@@ -507,6 +616,7 @@ direction : int
     
     shared_ptr<CF> GetReferenceCoordinateCF (int dim)
     {
+      PyCheckInt (dim, 1, 3, "dim");
       switch(dim)
 	{
 	case 1:
@@ -520,6 +630,7 @@ direction : int
     
     shared_ptr<CF> GetNormalVectorCF (int dim)
     {
+      PyCheckInt (dim, 1, 6, "dim");
       return NormalVectorCF(dim);
     }
     shared_ptr<CF> GetNormalVectorCF (ngcomp::Region& region)
@@ -546,31 +657,40 @@ direction : int
 
     shared_ptr<CF> GetTangentialVectorCF (int dim, bool consistent)
     {
+      PyCheckInt (dim, 1, 3, "dim");
       return TangentialVectorCF(dim, consistent);
     }
 
     shared_ptr<CF> GetJacobianMatrixCF (int dims, int dimr)
     {
+      PyCheckInt (dims, 1, 3, "dims");
+      PyCheckInt (dimr, 1, 3, "dimr");
+      if (dims > dimr)
+        throw py::value_error ("dims must not exceed dimr");
       return JacobianMatrixCF(dims,dimr);
     }
 
     shared_ptr<CF> GetWeingartenCF (int dim)
     {
+      PyCheckInt (dim, 2, 3, "dim");
       return WeingartenCF(dim);
     }
 
     shared_ptr<CF> GetVertexTangentialVectorsCF (int dim)
     {
+      PyCheckInt (dim, 2, 3, "dim");
       return VertexTangentialVectorsCF(dim);
     }
 
     shared_ptr<CF> GetEdgeFaceTangentialVectorsCF (int dim)
     {
+      PyCheckInt (dim, 3, 3, "dim");
       return EdgeFaceTangentialVectorsCF(dim);
     }
     
     shared_ptr<CF> GetEdgeCurvatureCF (int dim)
     {
+      PyCheckInt (dim, 2, 3, "dim");
       return EdgeCurvatureCF(dim);
     }
     shared_ptr<CF> GetNumElsOnFacetCF()
@@ -671,8 +791,9 @@ val : can be one of the following:
                     lst.append(data["data"]);
                     lst.append(data["version_stored"]);
                     lst.append(data["version_needed"]);
-                    PyArchive<BinaryInArchive> ar(lst);
+                    PyArchive<CheckedBinaryInArchive> ar(lst);
                     ar & cf;
+                    if (!cf) throw Exception("CoefficientFunction: archive contains no function");
                     return cf;
                   }))
     .def(py::init([] (py::object val, optional<py::tuple> dims)
@@ -689,7 +810,11 @@ val : can be one of the following:
             { // can now reshape without additional wrapper
               auto cdims = makeCArray<int> (*dims);
               int dimension = 1;
-              for (int d : cdims) dimension *= d;
+              for (int d : cdims)
+                {
+                  if (d < 0) throw py::value_error ("negative dimension in dims");
+                  dimension *= d;
+                }
               if (coef->Dimension() != dimension)
                 throw Exception("dims does not fit to dimension of CoefficientFunction");
 
@@ -709,6 +834,7 @@ val : can be one of the following:
 
     .def("__call__", [] (CF& self, BaseMappedIntegrationPoint & mip) -> py::object
 	  {
+            ngcomp::CheckPointContext (self, mip);
             auto Eval = [&] (auto vec) -> py::object
               {
                 self.Evaluate (mip, vec);
@@ -749,7 +875,7 @@ val : can be one of the following:
                   [] (shared_ptr<CF> self) { return Array<int>(self->Dimensions()); } ,
                   [] (shared_ptr<CF> self, py::tuple tup) { throw Exception("Use cf = cf.Reshape(tuple) instead of cf.dims=tuple"); /*self->SetDimensions(makeCArray<int>(tup));*/ } ,
                   "shape of CF:  (dim) for vector, (h,w) for matrix")
-    .def("Reshape", [] (shared_ptr<CF> self, py::tuple tup) { return self->Reshape(makeCArray<int>(tup)); } ,
+    .def("Reshape", [] (shared_ptr<CF> self, py::tuple tup) { return self->Reshape(PyReshapeDims(*self, tup)); } ,
          "reshape CF:  (dim) for vector, (h,w) for matrix")
     .def_property_readonly("shape",
                            [] (CF& self) { return makePyTuple(self.Dimensions()); },
@@ -777,12 +903,17 @@ val : can be one of the following:
     
     .def("__getitem__",  [](shared_ptr<CF> self, int comp)
                                          {
-                                           if (comp < 0 || comp >= self->Dimension())
-                                             throw py::index_error();
                                            return MakeComponentCoefficientFunction (self, comp);
                                          },
          py::arg("comp"),
          "returns component comp of vectorial CF")
+    .def("__iter__", [](py::object self)
+         {
+           py::list comps;
+           for (int i = 0; i < py::cast<CF&>(self).Dimension(); i++)
+             comps.append (self[py::int_(i)]);
+           return py::iter(comps);
+         })
     .def("__getitem__",  [](shared_ptr<CF> self, py::slice inds)
          {
            FlatArray<int> dims = self->Dimensions();
@@ -818,6 +949,8 @@ val : can be one of the following:
               throw Exception(ToString(ellipse_count) + " ellipses detected, but only one is allowed.");
            else if (ellipse_count == 1)
              {
+               if (comps.size() > dims.Size() + 1)
+                 throw py::index_error ("too many indices");
                py::list new_comps{};
                for (auto i : Range(comps.size()))
                  {
@@ -982,7 +1115,7 @@ cf : ngsolve.CoefficientFunction
           "depricated: use 'Diff' instead", 
           py::arg("variable"), py::arg("direction")=1.0)
     .def ("Diff", // &CoefficientFunction::Diff,
-          [] (shared_ptr<CF> coef, shared_ptr<CF> var, shared_ptr<CF> dir)
+          [] (shared_ptr<CF> coef, shared_ptr<CF> var, OptPtr<CF> dir)
           {
             if (!var->IsVariable())
               cout << IM(1) << "Warning: differentiationg by a variable not marked as Variable, \n"
@@ -1000,6 +1133,9 @@ cf : ngsolve.CoefficientFunction
 
     .def ("DiffShape", [] (shared_ptr<CF> coef, shared_ptr<CF> dir, std::vector<shared_ptr<CoefficientFunction>> Eulerian)
           {
+            if (!dir) throw py::value_error ("direction must not be None");
+            if (dir->Dimensions().Size() > 1)
+              throw py::value_error ("direction must be a vector field");
             auto shape = make_shared<DiffShapeCF>();
             for (auto gf : Eulerian)
               shape->Eulerian_gridfunctions.Append(gf);
@@ -1085,7 +1221,10 @@ cf : ngsolve.CoefficientFunction
 
     .def ("Compile", [] (shared_ptr<CF> coef, bool realcompile, int maxderiv, bool wait, bool keep_files)
           -> shared_ptr<CoefficientFunction>
-           { return Compile (coef, realcompile, maxderiv, wait, keep_files); },
+           {
+             PyCheckInt (maxderiv, 0, 2, "maxderiv");
+             return Compile (coef, realcompile, maxderiv, wait, keep_files);
+           },
            py::arg("realcompile")=false,
            py::arg("maxderiv")=2,
           py::arg("wait")=false,
@@ -1130,7 +1269,7 @@ keep_files : bool
                             return cf->EquivalenceKey();
                           })
 
-    .def (NGSPickle<CoefficientFunction>())
+    .def (NGSPickle<CoefficientFunction, BinaryOutArchive, CheckedBinaryInArchive>())
     .def("_BuildFieldLines", [](shared_ptr<CoefficientFunction > cf, shared_ptr<ngcomp::MeshAccess> ma,
                 const std::vector<std::tuple<double,double,double>> & start_points,
                 size_t num_fieldlines,
@@ -1143,6 +1282,8 @@ keep_files : bool
                 double critical_value
                 )
     {
+        if (cf->Dimension() != 3)
+          throw py::value_error ("field lines need a CoefficientFunction of dimension 3");
         Array<netgen::Point<3>> points;
         for(const auto & [x,y,z] : start_points)
             points.Append(netgen::Point<3>{x,y,z});
@@ -1370,11 +1511,22 @@ keep_files : bool
   m.def("Sym", [] (shared_ptr<CF> cf) { return SymmetricCF(cf); });
   m.def("Skew", [] (shared_ptr<CF> cf) { return SkewCF(cf); });
   m.def("Trace", [] (shared_ptr<CF> cf) { return TraceCF(cf); });
-  m.def("Id", [] (int dim) { return IdentityCF(dim); }, py::arg("dim"),
+  m.def("Id", [] (int dim) { PyCheckInt (dim, 1, 1000, "dim"); return IdentityCF(dim); }, py::arg("dim"),
         "Identity matrix of given dimension");
-  m.def("Id", [] (const Array<int>& dims) { return IdentityCF(dims); }, py::arg("dims"),
+  m.def("Id", [] (const Array<int>& dims) {
+      size_t prod = 1;
+      for (int d : dims)
+        {
+          PyCheckInt (d, 1, 1000, "dimension");
+          prod *= d;
+          if (prod > 1000) throw py::value_error ("total dimension must not exceed 1000");
+        }
+      return IdentityCF(dims); }, py::arg("dims"),
         "Identity tensor for a space with dimensions 'dims', ie. the result is of 'dims + dims'");
-  m.def("Zero", [] (const Array<int>& dims) { return ZeroCF(std::move(dims)); });
+  m.def("Zero", [] (const Array<int>& dims) {
+      for (int d : dims)
+        if (d < 0) throw py::value_error ("negative dimension");
+      return ZeroCF(std::move(dims)); });
   m.def("Inv", [] (shared_ptr<CF> cf) { return InverseCF(cf); });
   m.def("Cof", [] (shared_ptr<CF> cf) { return CofactorCF(cf); });
   m.def("Det", [] (shared_ptr<CF> cf) { return DeterminantCF(cf); });
@@ -1388,7 +1540,7 @@ keep_files : bool
           py::extract<shared_ptr<ngcomp::GridFunction>> egf(startingpoint);
           if (egf.check()) {
             const auto gf = egf();
-            if (gf->GetFESpace()->GetEvaluator())
+            if (gf->GetFESpace()->GetEvaluator(VOL) || gf->GetFESpace()->GetEvaluator(BND))
               return CreateMinimizationCF(expr, gf, tol, rtol, maxiter, allow_fail);
             else {
               // Probably a GF on a generic compound space
@@ -1491,7 +1643,7 @@ kwargs:
 
 )raw_string"));
   
-  m.def("LeviCivitaSymbol", &LeviCivitaCF);
+  m.def("LeviCivitaSymbol", [] (int dim) { PyCheckInt (dim, 1, 6, "dim"); return LeviCivitaCF(dim); });
   
   m.def("NewtonCF", [](shared_ptr<CF> expr, py::object startingpoint, optional<double> tol,
                        optional<double> rtol, optional<int> maxiter, optional<bool> allow_fail){
@@ -1501,7 +1653,7 @@ kwargs:
           py::extract<shared_ptr<ngcomp::GridFunction>> egf(startingpoint);
           if (egf.check()) {
             const auto gf = egf();
-            if (gf->GetFESpace()->GetEvaluator())
+            if (gf->GetFESpace()->GetEvaluator(VOL) || gf->GetFESpace()->GetEvaluator(BND))
               return CreateNewtonCF(expr, gf, tol, rtol, maxiter, allow_fail);
             else {
               // Probably a GF on a generic compound space
@@ -1592,6 +1744,7 @@ allow_fail : bool
                  LocalHeapMem<10000> lh("CF(MeshPoint)");
                  if(p.nr == -1)
                    throw Exception("Meshpoint not in mesh!");
+                 ngcomp::CheckMeshPoint (p);
                  auto & trafo = p.mesh->GetTrafo(ElementId(p.vb, p.nr), lh);
                  auto ip = IntegrationPoint(p.x, p.y, p.z);
                  ip.SetFacetNr(p.facetnr, p.eb);
@@ -1613,6 +1766,23 @@ allow_fail : bool
            auto pts = points.unchecked<1>(); // pts has array access without bounds checks
            size_t npoints = pts.shape(0);
            size_t dim = self->Dimension();
+           {
+             const ngcomp::MeshAccess * lastmesh = nullptr;
+             int lastkey = -1;
+             for (size_t i = 0; i < npoints; i++)
+               {
+                 auto & p = pts(i);
+                 if (p.nr == -1) continue;
+                 if (!p.mesh)
+                   throw Exception("Meshpoint " + to_string(i) + " has no mesh");
+                 ngcomp::CheckMeshPoint (p, lastmesh);
+                 VorB eb = p.facetnr == -1 ? VOL : (p.eb == VOL ? BND : VorB(p.eb));
+                 int key = int(p.vb) | (int(eb) << 2);
+                 if (p.mesh == lastmesh && key == lastkey) continue;
+                 ngcomp::CheckPointContext (*self, p.mesh, p.vb, p.mesh->GetDimension(), eb);
+                 lastmesh = p.mesh; lastkey = key;
+               }
+           }
            constexpr size_t maxp = 16;
 
            // collects consecutive points of one element into ir
@@ -1715,7 +1885,7 @@ value : float
 )raw_string"))
     .def (py::init<double>(),
           py::arg("value"), "Construct a ParameterCF from a scalar")
-    .def(NGSPickle<ParameterCoefficientFunction<double>>())
+    .def(NGSPickle<ParameterCoefficientFunction<double>, BinaryOutArchive, CheckedBinaryInArchive>())
     .def ("Set", [] (spParameterCF cf, double val)  { cf->SetValue (val); }, py::arg("value"),
           docu_string(R"raw_string(
 Modify parameter value.
@@ -1759,7 +1929,7 @@ value : complex
 )raw_string"))
     .def (py::init<Complex>(),
           py::arg("value"), "Construct a ParameterCF from a scalar")
-    .def(NGSPickle<ParameterCoefficientFunction<Complex>>())
+    .def(NGSPickle<ParameterCoefficientFunction<Complex>, BinaryOutArchive, CheckedBinaryInArchive>())
     .def("Set", [] (spParCFC cf, Complex val)
       { cf->SetValue (val); },
       py::arg("value"),
@@ -1781,6 +1951,7 @@ value : complex
              CoefficientFunction>
     (m, "PlaceholderCF")
     .def(py::init<shared_ptr<CF>>())
+    .def(NGSPickle<PlaceholderCoefficientFunction, BinaryOutArchive, CheckedBinaryInArchive>())
     .def("Set", &PlaceholderCoefficientFunction::Set)
     ;
 
@@ -1802,6 +1973,17 @@ vals : list
     .def(py::init
          ([](int order, py::list knots, py::list vals)
           {
+            PyCheckInt (order, 1, 1000, "order");
+            if (py::len(knots) == 0)
+              throw py::value_error ("knots must not be empty");
+            if (py::len(vals) + 1 < py::len(knots) || py::len(vals) > py::len(knots))
+              throw py::value_error ("len(vals) must be len(knots) or len(knots)-1");
+            {
+              auto ck = makeCArray<double> (knots);
+              for (size_t i = 1; i < ck.Size(); i++)
+                if (ck[i] < ck[i-1])
+                  throw py::value_error ("knots must be sorted");
+            }
             return make_shared<BSpline> (order,
                                          makeCArray<double> (knots),
                                          makeCArray<double> (vals));
@@ -1831,6 +2013,9 @@ Bilinear intepolation of data given on a regular grid
     .def(py::init
          ([](py::list x, py::list y, py::list v, int order, bool extrapolate)
           {
+            if (py::len(x) < 2 || py::len(y) < 2)
+              throw py::value_error ("x and y need at least two grid coordinates");
+            PyCheckSize (py::len(v), py::len(x)*py::len(y), "number of values");
             return make_shared<BSpline2D> (
                                          makeCArray<double> (x),
                                          makeCArray<double> (y),
@@ -1862,7 +2047,7 @@ extrapolate: bool = True
           {
             return BinaryOpCF (cx, cy, GenericBSpline2D(sp), "BSpline2D");
           }, py::arg("cx"), py::arg("cy"))
-    .def(NGSPickle<BSpline2D>())
+    .def(NGSPickle<BSpline2D, BinaryOutArchive, CheckedBinaryInArchive>())
     ;
 
   m.def ("LoggingCF", LoggingCF, py::arg("cf"), py::arg("logfile")="stdout");
@@ -1871,6 +2056,23 @@ extrapolate: bool = True
 
 
 // *************************************** Export FEM ********************************
+
+// named integrators without dim: pick the one for the element's space dimension
+static shared_ptr<BilinearFormIntegrator> ForTrafo (shared_ptr<BilinearFormIntegrator> bfi,
+                                                    const ElementTransformation & trafo)
+{
+  if (auto a = dynamic_pointer_cast<BilinearFormIntegratorAnyDim> (bfi))
+    return a->GetBFI (trafo.SpaceDim());
+  return bfi;
+}
+
+static shared_ptr<LinearFormIntegrator> ForTrafo (shared_ptr<LinearFormIntegrator> lfi,
+                                                  const ElementTransformation & trafo)
+{
+  if (auto a = dynamic_pointer_cast<LinearFormIntegratorAnyDim> (lfi))
+    return a->GetLFI (trafo.SpaceDim());
+  return lfi;
+}
 
 
 void NGS_DLL_HEADER ExportNgfem(py::module &m) {
@@ -1936,7 +2138,13 @@ et : ngsolve.fem.ET
 
   py::class_<MixedFiniteElement, shared_ptr<MixedFiniteElement>, FiniteElement>
     (m, "MixedFE", "pair of finite elements for trial and test-functions")
-    .def(py::init<const FiniteElement&, const FiniteElement&>())
+    .def(py::init([](const FiniteElement & fetrial, const FiniteElement & fetest)
+                  {
+                    if (fetrial.ElementType() != fetest.ElementType())
+                      throw Exception("MixedFE: trial element is "+ToString(fetrial.ElementType())
+                                      +", test element is "+ToString(fetest.ElementType()));
+                    return make_shared<MixedFiniteElement>(fetrial, fetest);
+                  }), py::keep_alive<1,2>(), py::keep_alive<1,3>())
     ;
   
   py::class_<BaseScalarFiniteElement, shared_ptr<BaseScalarFiniteElement>, 
@@ -2100,6 +2308,7 @@ z : double
 
   m.def("H1FE", [](ELEMENT_TYPE et, int order)
         {
+          PyCheckInt (order, 1, 100, "order");
           return SwitchET (et, [order] (auto et2) -> shared_ptr<BaseScalarFiniteElement>
                     {
                       constexpr ELEMENT_TYPE ET = et2.ElementType();
@@ -2122,6 +2331,7 @@ order : int
 
   m.def("L2FE", [](ELEMENT_TYPE et, int order)
         {
+          PyCheckInt (order, 0, 100, "order");
           return SwitchET (et, [order] (auto et2) -> shared_ptr<BaseScalarFiniteElement>
                     {
                       constexpr ELEMENT_TYPE ET = et2.ElementType();                      
@@ -2181,12 +2391,24 @@ weights : list
 )raw_string"))
     .def(py::init
          ([](ELEMENT_TYPE et, int order)
-          { return new IntegrationRule (et, order); }),
+          {
+            // 3D rules have O(order^3) points
+            PyCheckInt (order, 0, ElementTopology::GetSpaceDim(et) == 3 ? 300 : 1000, "order");
+            return new IntegrationRule (et, order); }),
          py::arg("element type"), py::arg("order"))
     
     .def(py::init
          ([](py::list points, py::list weights)
           {
+            if (len(points) == 0)
+              throw py::value_error ("IntegrationRule needs at least one point");
+            if (len(weights) != 0)
+              PyCheckSize (len(weights), len(points), "number of weights");
+            size_t pdim = len(py::tuple(points[0]));
+            if (pdim < 1 || pdim > 3)
+              throw py::value_error ("points need 1 to 3 coordinates");
+            for (size_t i = 0; i < len(points); i++)
+              PyCheckSize (len(py::tuple(points[i])), pdim, "number of coordinates");
             IntegrationRule * ir = new IntegrationRule ();
             for (size_t i = 0; i < len(points); i++)
               {
@@ -2301,6 +2523,7 @@ weights : list
                       throw Exception("Meshpoint at (" + to_string(pnt.x) + ", " + to_string(pnt.y) + ", " +
                                       to_string(pnt.z) + ") not in mesh!");
                     }
+                    ngcomp::CheckMeshPoint (pnt);
                     auto& trafo = pnt.mesh->GetTrafo(ElementId(pnt.vb, pnt.nr), global_alloc);
                     auto& mip = trafo(IntegrationPoint(pnt.x,pnt.y,pnt.z),global_alloc);
                     mip.SetOwnsTrafo(true);
@@ -2341,19 +2564,25 @@ weights : list
         -> shared_ptr<ElementTransformation>
         {
           int nv = ElementTopology::GetNVertices(et);
-          int dim = py::len(vertices[0]);
+          if (Dim(et) < 1 || Dim(et) > 3)
+            throw py::value_error ("unsupported element type");
+          PyCheckSize (py::len(vertices), nv, "number of vertices");
+          int dim = Dim(et);
+          for (int i : Range(nv))
+            PyCheckSize (py::len(vertices[py::int_(i)]), dim, "vertex dimension");
           Matrix<> pmat(nv,dim);
           for (int i : Range(nv))
             for (int j : Range(dim))
               pmat(i,j) = py::extract<double> (vertices[py::int_(i)][py::int_(j)])();
+          // belongs to no mesh: GridFunctions use the point search
           switch (Dim(et))
             {
             case 1:
-              return make_shared<FE_ElementTransformation<1,1>> (et, pmat);
+              return make_shared<MeshlessElementTransformation<1>> (et, pmat);
             case 2:
-              return make_shared<FE_ElementTransformation<2,2>> (et, pmat);
+              return make_shared<MeshlessElementTransformation<2>> (et, pmat);
             case 3:
-              return make_shared<FE_ElementTransformation<3,3>> (et, pmat);
+              return make_shared<MeshlessElementTransformation<3>> (et, pmat);
             default:
               throw Exception ("cannot create ElementTransformation");
             }
@@ -2363,22 +2592,28 @@ weights : list
     .def_property_readonly("spacedim", &ElementTransformation::SpaceDim, "Space dimension of the element transformation")
     .def_property_readonly("elementid", &ElementTransformation::GetElementId, "Element ID of the element transformation")
     .def_property_readonly("curved", &ElementTransformation::IsCurvedElement, "Is mapping non-affine ?")    
+    // mapped points refer to the trafo; keep_alive by hand, py::keep_alive on overloads
+    // breaks when an overload is rejected
     .def ("__call__", [] (shared_ptr<ElementTransformation> self, double x, double y, double z)
            {
-             return &(*self)(IntegrationPoint(x,y,z), global_alloc);
+             py::object res = py::cast(&(*self)(IntegrationPoint(x,y,z), global_alloc), py::return_value_policy::take_ownership);
+             py::detail::keep_alive_impl (res, py::cast(self));
+             return res;
            },
-          py::arg("x"), py::arg("y")=0, py::arg("z")=0,
-          py::return_value_policy::reference)
+          py::arg("x"), py::arg("y")=0, py::arg("z")=0)
     .def ("__call__", [] (shared_ptr<ElementTransformation> self, IntegrationPoint & ip)
            {
-             return &(*self)(ip, global_alloc);
-           }, py::arg("ip"), py::return_value_policy::take_ownership)
+             py::object res = py::cast(&(*self)(ip, global_alloc), py::return_value_policy::take_ownership);
+             py::detail::keep_alive_impl (res, py::cast(self));
+             return res;
+           }, py::arg("ip"))
     ;
 
   if(have_numpy)
     {
-      eltrans_class.def("__call__", [](ElementTransformation& self, IntegrationRule& ir)
+      eltrans_class.def("__call__", [](shared_ptr<ElementTransformation> pself, IntegrationRule& ir)
                                     {
+                                      auto & self = *pself;
                                       Array<MeshPoint> pts;
                                       pts.SetAllocSize(ir.Size());
                                       for(auto& ip : ir)
@@ -2387,7 +2622,9 @@ weights : list
                                                              (ngcomp::MeshAccess*) self.GetMesh(),
                                                              self.VB(),
                                                              self.GetElementNr()});
-                                      return MoveToNumpyArray(pts);
+                                      py::object res = MoveToNumpyArray(pts);
+                                      py::detail::keep_alive_impl (res, py::cast(pself));
+                                      return res;
                                     });
     }
 
@@ -2408,6 +2645,12 @@ weights : list
            LocalHeap lh(1000000);           
            Matrix<double,ColMajor> mat(diffop.Dim(), fel.GetNDof());
 
+           if (mp.nr == -1 || !mp.mesh)
+             throw Exception("Meshpoint not in mesh!");
+           ngcomp::CheckMeshPoint (mp);
+           diffop.CheckElement (fel);
+           if (diffop.OnlyOnFacets() && mp.vb == diffop.VB() && mp.facetnr == -1)
+             throw Exception("operator '" + diffop.Name() + "' can be evaluated only on element facets");
            auto ei = ElementId(mp.vb, mp.nr);
            auto& trafo = mp.mesh->GetTrafo(ei, lh);
            IntegrationPoint ip(mp.x, mp.y, mp.z);
@@ -2453,8 +2696,7 @@ kwargs : kwargs
           Array<shared_ptr<CoefficientFunction>> coef = MakeCoefficients(py_coef);
           auto bfi = GetIntegrators().CreateBFI (name, dim, coef);
 
-          if (!bfi) cerr << "undefined integrator '" << name
-                         << "' in " << dim << " dimension" << endl;
+          if (!bfi) throw Exception ("undefined integrator '" + name + "' in " + ToString(dim) + " dimension");
 
           if (filename.length())
             {
@@ -2464,6 +2706,7 @@ kwargs : kwargs
           bfi -> SetFlags (flags);
           if (imag)
             bfi = make_shared<ComplexBilinearFormIntegrator> (bfi, Complex(0,1));
+          bfi -> context_coefficients = coef;
           bfi_class.attr("__initialize__")(bfi,**kwargs);
           return bfi;
         }),
@@ -2566,6 +2809,8 @@ intrule : ngsolve.fem.Integrationrule
              const FiniteElement & fe, const ElementTransformation &trafo,
              size_t heapsize, bool complex)
          {
+           self = ForTrafo (self, trafo);
+           self->CheckElement (fe);
            while (true)
              {
                LocalHeap lh(heapsize);
@@ -2619,6 +2864,8 @@ complex : bool
              const ElementTransformation &trafo,
              size_t heapsize)
          {
+           self = ForTrafo (self, trafo);
+           self->CheckElement (fe);
            while (true)
              {
                LocalHeap lh(heapsize);
@@ -2662,6 +2909,8 @@ heapsize : int
              const ElementTransformation &trafo,
              size_t heapsize)
          {
+           self = ForTrafo (self, trafo);
+           self->CheckElement (fe);
            while (true)
              {
                LocalHeap lh(heapsize);
@@ -2803,6 +3052,7 @@ definedonelem : object
       
       if (imag)
         lfi = make_shared<ComplexLinearFormIntegrator> (lfi, Complex(0,1));
+      lfi -> context_coefficients = coef;
       return lfi;
     }),
          py::arg("name")="lfi",py::arg("dim")=-1,
@@ -2851,6 +3101,8 @@ ir : ngsolve.fem.IntegrationRule
          [] (shared_ptr<LFI>  self, const FiniteElement & fe, const ElementTransformation& trafo,
              size_t heapsize, bool complex)
          {
+           self = ForTrafo (self, trafo);
+           self->CheckElement (fe);
            while (true)
              {
                try
@@ -2943,7 +3195,11 @@ alpha : double
 )raw_string"));
     
                            
-  m.def("GenerateL2ElementCode", &GenerateL2ElementCode);
+  m.def("GenerateL2ElementCode", [] (int order)
+        {
+          PyCheckInt (order, 0, 20, "order");
+          return GenerateL2ElementCode(order);
+        }, py::arg("order"));
 
   m.def("VoxelCoefficient",
         [](py::tuple pystart, py::tuple pyend, py::array values,

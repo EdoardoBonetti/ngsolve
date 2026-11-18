@@ -23,6 +23,8 @@
 #include "../fem/h1lofe.hpp"
 #include <bdbequations.hpp> 
 #include <regex>
+#include <set>
+#include <mutex>
 
 
 namespace ngcomp
@@ -838,10 +840,43 @@ namespace ngcomp
 
 
 
+  // live MeshAccess objects, for validating raw mesh pointers in MeshPoints
+  static std::mutex & LiveMeshMutex() { static auto m = new std::mutex; return *m; }
+  static std::set<const MeshAccess*> & LiveMeshes() { static auto s = new std::set<const MeshAccess*>; return *s; }
+  static void RegisterLiveMesh (const MeshAccess * ma, bool add)
+  {
+    std::lock_guard<std::mutex> guard(LiveMeshMutex());
+    if (add) LiveMeshes().insert(ma);
+    else LiveMeshes().erase(ma);
+  }
+
+  void CheckMeshPoint (const MeshPoint & mp, const MeshAccess * known_live)
+  {
+    if (mp.mesh != known_live)
+      {
+        std::lock_guard<std::mutex> guard(LiveMeshMutex());
+        if (!LiveMeshes().count(mp.mesh))
+          throw Exception ("MeshPoint refers to a mesh that does not exist (any more)");
+      }
+    auto & ma = *mp.mesh;
+    if (int(mp.vb) < 0 || int(mp.vb) > ma.GetDimension())
+      throw Exception ("MeshPoint has illegal VorB " + ToString(int(mp.vb)));
+    if (mp.nr < 0 || size_t(mp.nr) >= ma.GetNE(mp.vb))
+      throw RangeException ("MeshPoint element number", mp.nr, 0, ma.GetNE(mp.vb));
+    if (mp.facetnr != -1)
+      {
+        if (int(mp.eb) < 1 || int(mp.eb) > 3)
+          throw Exception ("MeshPoint has illegal element-boundary VorB " + ToString(int(mp.eb)));
+        int nf = ElementTopology::GetNFacets (ma.GetElType(ElementId(mp.vb, mp.nr)));
+        if (mp.facetnr < 0 || mp.facetnr >= nf)
+          throw RangeException ("MeshPoint facet number", mp.facetnr, 0, nf);
+      }
+  }
+
   MeshAccess :: MeshAccess ()
     : mesh(shared_ptr<netgen::Mesh>())
   {
-    ;
+    RegisterLiveMesh (this, true);
   }
 
 
@@ -855,6 +890,7 @@ namespace ngcomp
 
     mesh.UpdateTopology();  
     UpdateBuffers();
+    RegisterLiveMesh (this, true);
   }
 
   MeshAccess :: MeshAccess (string filename, NgMPI_Comm amesh_comm)
@@ -864,11 +900,12 @@ namespace ngcomp
     // ngstd::printmessage_importance = netgen::printmessage_importance;
 
     UpdateBuffers();
+    RegisterLiveMesh (this, true);
   }
   
   MeshAccess :: ~MeshAccess ()
   {
-    ;
+    RegisterLiveMesh (this, false);
   }
 
   /*
@@ -1221,108 +1258,22 @@ namespace ngcomp
     RegionTimer reg(timer_neighbours);
 
     const auto& nmesh = *GetNetgenMesh();
-    const auto& topology = nmesh.GetTopology();
-
     for(auto i : Range(4))
       for(auto j : Range(4))
-        neighbours[i][j].SetSize(nregions[i]);
+        neighbours[i][j] = DynamicTable<size_t>(nregions[i]);
 
-    Array<int> edgemap(GetNEdges());
-    edgemap = -1;
-    for(auto seg : Elements(VorB(dim-1)))
-      edgemap[seg.edges[0]] = seg.GetIndex();
-
-    Array<int> vertmap(GetNV());
-    vertmap = -1;
-    for(auto pel : Elements(VorB(dim)))
-      vertmap[pel.Vertices()[0]] = pel.GetIndex();
-
-    if(GetDimension() == 3)
-      {
-        for(auto sei : Range(nmesh.SurfaceElements()))
+    // cross-codim incidence from netgen, indexed by entity dimension dim-vb
+    auto incidence = nmesh.GetRegionIncidence();
+    for(auto i : Range(dim+1))
+      for(auto j : Range(dim+1))
+        if(i != j)
           {
-            netgen::ElementIndex el1, el2;
-            topology.GetSurface2VolumeElement(sei, el1, el2);
-            const auto& sel = nmesh[sei];
-            auto bc = sel.GetIndex().Nr0();   // boundary region = face descriptor
-            if(el1.IsValid())
-              {
-                auto index1 = nmesh[el1].GetIndex().Nr0();
-                neighbours[BND][VOL].AddUnique(bc, index1);
-                neighbours[VOL][BND].AddUnique(index1, bc);
-              }
-            if(el2.IsValid())
-              {
-                auto index2 = nmesh[el2].GetIndex().Nr0();
-                neighbours[BND][VOL].AddUnique(bc, index2);
-                neighbours[VOL][BND].AddUnique(index2, bc);
-              }
+            const auto & tab = incidence[dim-i][dim-j];
+            for(auto r : Range(min(tab.Size(), size_t(nregions[i]))))
+              for(auto o : tab[r])
+                if(o < nregions[j])
+                  neighbours[i][j].Add(r, o);
           }
-        for(auto ei : Elements(VOL))
-          {
-            const auto& el = GetElement(ei);
-            auto index = el.GetIndex();
-            for (auto edge : el.Edges())
-              {
-                if(auto eindex = edgemap[edge]; eindex != -1)
-                  {
-                    neighbours[VOL][BBND].AddUnique(index, eindex);
-                    neighbours[BBND][VOL].AddUnique(eindex, index);
-                  }
-              }
-            for(auto v : el.Vertices())
-              {
-                if(auto vindex = vertmap[v]; vindex != -1)
-                  {
-                    neighbours[BBBND][VOL].AddUnique(vindex, index);
-                    neighbours[VOL][BBBND].AddUnique(index, vindex);
-                  }
-              }
-          }
-      }
-    auto edge_vb = VorB(GetDimension()-1);
-    auto point_vb = VorB(GetDimension());
-    if(GetDimension() >= 2)
-      {
-        auto surf_vb = VorB(GetDimension()-2);
-        for(auto sei : Elements(surf_vb))
-          {
-            const auto& sel = GetElement(sei);
-            auto index = sel.GetIndex();
-            for(auto edge : sel.Edges())
-              {
-                if(auto eindex = edgemap[edge]; eindex != -1)
-                  {
-                    neighbours[surf_vb][edge_vb].AddUnique(index, eindex);
-                    neighbours[edge_vb][surf_vb].AddUnique(eindex, index);
-                  }
-              }
-            for(auto v : sel.Vertices())
-              {
-                if(auto vindex = vertmap[v]; vindex != -1)
-                  {
-                    neighbours[surf_vb][point_vb].AddUnique(index, vindex);
-                    neighbours[point_vb][surf_vb].AddUnique(vindex, index);
-                  }
-              }
-          }
-      }
-    if(GetDimension() >= 1)
-      {
-        for(auto ei : Elements(edge_vb))
-          {
-            const auto& seg = GetElement(ei);
-            auto index = seg.GetIndex();
-            for(auto v : seg.Vertices())
-              {
-                if(auto vindex = vertmap[v]; vindex != -1)
-                  {
-                    neighbours[edge_vb][point_vb].AddUnique(index, vindex);
-                    neighbours[point_vb][edge_vb].AddUnique(vindex, index);
-                  }
-              }
-          }
-      }
 
     // same codim neighbours have common codim-1 neighbour
     for(auto i : Range(4))
@@ -1614,8 +1565,7 @@ namespace ngcomp
   void MeshAccess :: SetDeformation (shared_ptr<GridFunction> def)
   {
     if (def)
-      if (dim != def->Dimension())
-        throw Exception ("Mesh::SetDeformation needs a GridFunction with dim="+ToString(dim));
+      CheckDeformation (*def, *this);
       
     deformation = std::move(def);
   }
@@ -1626,6 +1576,8 @@ namespace ngcomp
         throw Exception("MeshAccess::SetPML: was not able to set PML, domain index too high!");
       if (pml_trafo->GetDimension()!=dim)
         throw Exception("MeshAccess::SetPML: dimension of PML = "+ToString(pml_trafo->GetDimension())+" does not fit mesh dimension!");
+      // the transformation is evaluated on the volume elements of the domain
+      CheckPMLContext (*pml_trafo, MakeCFContext (*this, CFContext::EVALUATE, VOL));
       pml_trafos[_domnr] = pml_trafo; 
     }
     
@@ -1934,15 +1886,29 @@ namespace ngcomp
       mask->Clear();
   }
 
+  void Region :: CheckCompatible (const Region & r2, const char * op) const
+  {
+    if (mesh != r2.mesh)
+      throw Exception (string("Region ") + op + ": regions belong to different meshes");
+    if (vb != r2.vb)
+      throw Exception (string("Region ") + op + ": cannot combine " + ToString(vb) + " and " + ToString(r2.vb)
+                       + " regions, their indices refer to different region lists");
+    if (mask->Size() != r2.mask->Size())
+      throw Exception (string("Region ") + op + ": masks of different size ("
+                       + ToString(mask->Size()) + " vs " + ToString(r2.mask->Size()) + "), mesh changed in between?");
+  }
+
   Region Region :: GetNeighbours(VorB other_vb)
   {
-    if(mesh->neighbours[vb][other_vb].Size() == 0)
-      {
-        static mutex calc_neighbour_mutex;
-        lock_guard<mutex> guard(calc_neighbour_mutex);
-        if(mesh->neighbours[vb][other_vb].Size() == 0)
+    {
+      static mutex calc_neighbour_mutex;
+      lock_guard<mutex> guard(calc_neighbour_mutex);
+      if(mesh->neighbours_timestamp != mesh->GetTimeStamp())
+        {
           mesh->BuildNeighbours();
-      }
+          mesh->neighbours_timestamp = mesh->GetTimeStamp();
+        }
+    }
     Region neighbours(mesh, other_vb);
     for(auto i : Range(mask->Size()))
       if(mask->Test(i))
@@ -1965,6 +1931,195 @@ namespace ngcomp
     HashArchive ar;
     ar & *mask;
     return ar.GetHash();
+  }
+
+
+  MixedRegion :: MixedRegion (const shared_ptr<MeshAccess> & amesh)
+    : mesh(amesh)
+  {
+    if (!mesh)
+      throw Exception ("MixedRegion needs a mesh");
+    for (int i = 0; i < 4; i++)
+      {
+        masks[i] = make_shared<BitArray>(mesh->GetNRegions(VorB(i)));
+        masks[i]->Clear();
+      }
+  }
+
+  MixedRegion :: MixedRegion (const Region & reg)
+    : MixedRegion (reg.Mesh())
+  {
+    masks[reg.VB()] = make_shared<BitArray>(reg.Mask());
+  }
+
+  MixedRegion :: MixedRegion (const shared_ptr<MeshAccess> & amesh, const MixedRegionDescriptor & rd)
+    : MixedRegion (amesh)
+  {
+    for (int i = 0; i < 4; i++)
+      if (rd.names[i])
+        *masks[i] = Region(mesh, VorB(i), *rd.names[i]).Mask();
+  }
+
+  MixedRegion MixedRegion :: Copy () const
+  {
+    MixedRegion res(mesh);
+    for (int i = 0; i < 4; i++)
+      *res.masks[i] = *masks[i];
+    return res;
+  }
+
+  Region MixedRegion :: operator[] (VorB vb) const
+  {
+    return Region (mesh, vb, *masks[vb]);
+  }
+
+  bool MixedRegion :: Empty() const
+  {
+    for (auto & m : masks)
+      if (m->NumSet()) return false;
+    return true;
+  }
+
+  void MixedRegion :: CheckCompatible (const MixedRegion & r2, const char * op) const
+  {
+    if (mesh != r2.mesh)
+      throw Exception (string("MixedRegion ") + op + ": regions belong to different meshes");
+    for (int i = 0; i < 4; i++)
+      if (masks[i]->Size() != r2.masks[i]->Size())
+        throw Exception (string("MixedRegion ") + op + ": " + ToString(VorB(i)) + " masks of different size ("
+                         + ToString(masks[i]->Size()) + " vs " + ToString(r2.masks[i]->Size()) + "), mesh changed in between?");
+  }
+
+  MixedRegion MixedRegion :: operator| (const MixedRegion & r2) const
+  {
+    CheckCompatible (r2, "|");
+    MixedRegion res(mesh);
+    for (int i = 0; i < 4; i++)
+      res.masks[i] = make_shared<BitArray>(BitArray(*masks[i]).Or(*r2.masks[i]));
+    return res;
+  }
+
+  MixedRegion MixedRegion :: operator& (const MixedRegion & r2) const
+  {
+    CheckCompatible (r2, "&");
+    MixedRegion res(mesh);
+    for (int i = 0; i < 4; i++)
+      res.masks[i] = make_shared<BitArray>(BitArray(*masks[i]).And(*r2.masks[i]));
+    return res;
+  }
+
+  MixedRegion MixedRegion :: operator- (const MixedRegion & r2) const
+  {
+    CheckCompatible (r2, "-");
+    MixedRegion res(mesh);
+    for (int i = 0; i < 4; i++)
+      res.masks[i] = make_shared<BitArray>(BitArray(*masks[i]).And(BitArray(*r2.masks[i]).Invert()));
+    return res;
+  }
+
+  MixedRegion MixedRegion :: operator~ () const
+  {
+    MixedRegion res(mesh);
+    for (int i = 0; i < 4; i++)
+      res.masks[i] = make_shared<BitArray>(BitArray(*masks[i]).Invert());
+    return res;
+  }
+
+  bool MixedRegion :: operator== (const MixedRegion & r2) const
+  {
+    if (mesh != r2.mesh) return false;
+    for (int i = 0; i < 4; i++)
+      if (masks[i]->Size() != r2.masks[i]->Size() || !(*masks[i] == *r2.masks[i]))
+        return false;
+    return true;
+  }
+
+  size_t MixedRegion :: Hash() const
+  {
+    HashArchive ar;
+    for (auto & m : masks) ar & *m;
+    return ar.GetHash();
+  }
+
+  MixedRegion MixedRegion :: Boundary() const
+  {
+    MixedRegion res(mesh);
+    int dim = mesh->GetDimension();
+    for (int i = 0; i < dim; i++)
+      res.masks[i+1]->Or ((*this)[VorB(i)].GetNeighbours(VorB(i+1)).Mask());
+    return res;
+  }
+
+  MixedRegion MixedRegion :: Closure() const
+  {
+    MixedRegion res = Copy();
+    int dim = mesh->GetDimension();
+    for (int i = 0; i < dim; i++)
+      {
+        Region ri = (*this)[VorB(i)];
+        for (int j = i+1; j <= dim; j++)
+          res.masks[j]->Or (ri.GetNeighbours(VorB(j)).Mask());
+      }
+    return res;
+  }
+
+  class MixedRegionIndicatorCF
+    : public T_CoefficientFunction<MixedRegionIndicatorCF, CoefficientFunctionNoDerivative>
+  {
+    MixedRegion reg;
+    typedef T_CoefficientFunction<MixedRegionIndicatorCF, CoefficientFunctionNoDerivative> BASE;
+  public:
+    MixedRegionIndicatorCF() { elementwise_constant = true; }
+    MixedRegionIndicatorCF (const MixedRegion & areg)
+      : BASE(1, false), reg(areg)
+    { elementwise_constant = true; }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      if (!ctx.mesh)
+        throw Exception ("IndicatorCF needs the region index of a mesh element");
+      if (ctx.mesh != reg.Mesh().get())
+        throw Exception ("IndicatorCF: the region belongs to another mesh");
+    }
+
+    double Indicator (const ElementTransformation & trafo) const
+    {
+      auto & mask = reg.Mask(trafo.VB());
+      size_t ind = trafo.GetElementIndex();
+      return (ind < mask.Size() && mask.Test(ind)) ? 1.0 : 0.0;
+    }
+
+    template <typename MIR, typename T, ORDERING ORD>
+    void T_Evaluate (const MIR & ir, BareSliceMatrix<T,ORD> values) const
+    {
+      double v = Indicator(ir.GetTransformation());
+      for (size_t i = 0; i < ir.Size(); i++)
+        values(0,i) = v;
+    }
+
+    void DoArchive (Archive & ar) override
+    {
+      BASE::DoArchive(ar);
+      ar & reg;
+    }
+  };
+
+  shared_ptr<CoefficientFunction> MixedRegion :: IndicatorCF() const
+  {
+    return make_shared<MixedRegionIndicatorCF> (Copy());
+  }
+
+  MixedRegion MixedRegion :: Star() const
+  {
+    MixedRegion res = Copy();
+    int dim = mesh->GetDimension();
+    for (int i = 1; i <= dim; i++)
+      {
+        Region ri = (*this)[VorB(i)];
+        for (int j = 0; j < i; j++)
+          res.masks[j]->Or (ri.GetNeighbours(VorB(j)).Mask());
+      }
+    return res;
   }
 
   double MeshAccess :: ElementVolume (int elnr) const
@@ -2175,6 +2330,8 @@ namespace ngcomp
 
   void MeshAccess :: Curve (int order)
   {
+    if (order < 1 || order > 50)
+      throw Exception ("Curve: order must be between 1 and 50, got " + ToString(order));
     mesh.Curve(order);
   } 
   
@@ -2357,6 +2514,8 @@ namespace ngcomp
   RegionCF(VorB vb, shared_ptr<CoefficientFunction> default_value, const Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>>& region_values)
   {
     Array<shared_ptr<CoefficientFunction>> cfs(GetNRegions(vb));
+    Array<bool> given(cfs.Size());
+    given = false;
     shared_ptr<MeshAccess> spm(this, NOOP_Deleter);
     for(const auto& val : region_values)
       {
@@ -2369,17 +2528,59 @@ namespace ngcomp
             region = *get_if<Region>(&key);
             if(region.VB() != vb)
               throw Exception("Region with false vb given to region wise CF!");
+            if(region.Mesh().get() != this)
+              throw Exception("Region of another mesh given to region wise CF!");
+            if(region.Mask().Size() != cfs.Size())
+              throw Exception("Region does not fit the mesh, mesh changed after creating the region?");
           }
         for(auto i : Range(region.Mask().Size()))
           {
             if(region.Mask()[i])
-              cfs[i] = val.second;
+              {
+                cfs[i] = val.second;
+                given[i] = true;
+              }
           }
       }
+    // an explicit nullptr stays undefined
     for(auto i : Range(cfs))
-      if(cfs[i] == nullptr)
+      if(!given[i])
         cfs[i] = default_value;
     return MakeDomainWiseCoefficientFunction(std::move(cfs), vb);
+  }
+
+  shared_ptr<CoefficientFunction> MeshAccess ::
+  RegionCF(shared_ptr<CoefficientFunction> default_value, const Array<pair<Region, shared_ptr<CoefficientFunction>>>& region_values)
+  {
+    std::array<Array<shared_ptr<CoefficientFunction>>,4> cfs;
+    std::array<Array<bool>,4> given;
+    for (auto & [region, cf] : region_values)
+      {
+        VorB vb = region.VB();
+        if (region.Mesh().get() != this)
+          throw Exception("Region of another mesh given to region wise CF!");
+        if (region.Mask().Size() != GetNRegions(vb))
+          throw Exception("Region does not fit the mesh, mesh changed after creating the region?");
+        if (!cfs[vb].Size())
+          {
+            cfs[vb].SetSize (GetNRegions(vb));
+            cfs[vb] = nullptr;
+            given[vb].SetSize (GetNRegions(vb));
+            given[vb] = false;
+          }
+        for (auto i : Range(region.Mask().Size()))
+          if (region.Mask()[i])
+            {
+              cfs[vb][i] = cf;
+              given[vb][i] = true;
+            }
+      }
+    // an explicit nullptr stays undefined, codims without a given region too
+    for (int vb : Range(4))
+      for (auto i : Range(cfs[vb]))
+        if (!given[vb][i])
+          cfs[vb][i] = default_value;
+    return MakeRegionCoefficientFunction (cfs);
   }
 
   class BoundaryFromVolumeCoefficientFunction :
@@ -2397,6 +2598,31 @@ namespace ngcomp
     }
 
     ~BoundaryFromVolumeCoefficientFunction() { ; }
+
+    Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
+    { return { vol_cf }; }
+    bool UsesInputValues() const override { return false; }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      if (ctx.EvalVB() > BND)
+        throw Exception ("BoundaryFromVolumeCF is defined on volume and boundary elements");
+    }
+
+    // on boundary elements the input is evaluated on the facet of the volume element,
+    // there are no trial/test-functions of the volume element
+    const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const override
+    {
+      if (ctx.EvalVB() != BND) return &ctx;
+      buffer = ctx;
+      buffer.purpose = CFContext::EVALUATE;
+      buffer.vb = VOL;
+      buffer.element_vb = BND;
+      buffer.skeleton = false;
+      buffer.trialspace = nullptr;
+      buffer.testspace = nullptr;
+      return &buffer;
+    }
     
     void DoArchive(Archive& ar) override
     {
@@ -2404,7 +2630,9 @@ namespace ngcomp
       ar.Shallow(vol_cf);
     }
 
-    virtual bool DefinedOn (const ElementTransformation & trafo) override
+    // vol_cf is evaluated by the node itself, on boundary elements on the volume neighbours
+    bool RestrictsDefinition () const override { return vol_cf->DefinitionRestricted(); }
+    bool LocallyDefinedOn (const ElementTransformation & trafo) const override
     {
       auto ei = trafo.GetElementId();
       if (ei.IsVolume())
@@ -2509,6 +2737,29 @@ namespace ngcomp
     }
   };
 
+  Region DefinedOnRegion (CoefficientFunction & cf, const Region & region)
+  {
+    auto & ma = region.Mesh();
+    VorB vb = region.VB();
+    Region defined (ma, vb);
+    BitArray todo (region.Mask());
+    size_t open = todo.NumSet();
+    LocalHeap lh (100000, "definedonregion");
+    for (ElementId ei : ma->Elements(vb))
+      {
+        if (!open) break;
+        int index = ma->GetElIndex(ei);
+        // elements without region have index -1
+        if (index < 0 || size_t(index) >= todo.Size() || !todo.Test(index)) continue;
+        todo.Clear(index);
+        open--;
+        HeapReset hr(lh);
+        if (cf.DefinedOn (ma->GetTrafo(ei, lh)))
+          defined.Mask().SetBit(index);
+      }
+    return defined;
+  }
+
   shared_ptr<CoefficientFunction>
   MakeBoundaryFromVolumeCoefficientFunction  (shared_ptr<CoefficientFunction> avol_cf)
   {
@@ -2528,6 +2779,9 @@ namespace ngcomp
       : CoefficientFunctionNoDerivative(_func->Dimension()),
         func(_func), trafo(_trafo), region(_region)
     {
+      if (trafo->Dimension() != region.Mesh()->GetDimension())
+        throw Exception ("CoordinateTrafo: the mapping has dimension " + ToString(trafo->Dimension()) +
+                         ", the mesh has dimension " + ToString(region.Mesh()->GetDimension()));
     }
 
     using CoefficientFunctionNoDerivative::Evaluate;
@@ -2539,6 +2793,21 @@ namespace ngcomp
     }
 
 
+    Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
+    { return { func, trafo }; }
+    bool UsesInputValues() const override { return false; }
+    // the inputs live in two contexts, checked in CheckContext
+    const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const override { return nullptr; }
+
+    // trafo on the outer element, func on the elements of region
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CFContext c = ctx;
+      c.purpose = CFContext::EVALUATE;
+      ngfem::CheckContext (*trafo, c);
+      ngfem::CheckContext (*func, MakeCFContext (*region.Mesh(), CFContext::EVALUATE, region.VB(), VOL, false, false));
+    }
+    
     virtual void Evaluate(const BaseMappedIntegrationPoint & mip,
 			  FlatVector<> result) const override
     {
@@ -2578,6 +2847,8 @@ namespace ngcomp
         {
           throw Exception("TrafoCF not implemented for BBBND!");
         }
+      if (elnr < 0)
+        throw Exception ("CoordinateTrafo: mapped point " + ToString(mapped_point) + " is not in the region");
       auto& eltrafo = region.Mesh()->GetTrafo(ElementId(region.VB(), elnr), global_alloc);
       auto& mapped_mip = eltrafo(ip, global_alloc);
       func->Evaluate(mapped_mip, result);
@@ -2610,6 +2881,14 @@ namespace ngcomp
     {
       return "number of els on facet";
     }
+
+    // facet points of volume elements, or boundary elements (which are facets)
+    void CheckContext (const CFContext & ctx) const override
+    {
+      if (ctx.EvalVB() == VOL && ctx.OnElementFacet()) return;
+      if (ctx.EvalVB() == BND && ctx.element_vb == VOL) return;
+      throw Exception ("num_els_on_facet needs points on facets of volume elements (skeleton=True, element_boundary=True) or boundary elements");
+    }
     
     using CoefficientFunctionNoDerivative::Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override 
@@ -2621,12 +2900,12 @@ namespace ngcomp
       auto & trafo  = mip.GetTransformation();
       const ngcomp::MeshAccess * ma = static_cast<const ngcomp::MeshAccess*> (trafo.GetMesh());
       auto ei = trafo.GetElementId();
-      auto fnr = mip.IP().FacetNr(); // local facet nr
-      
       auto facets = ma->GetElFacets(ei);
+      // a boundary element is a facet itself
+      int facet = ei.IsVolume() ? facets[mip.IP().FacetNr()] : facets[0];
       
       Array<int> elnums;
-      ma -> GetFacetElements(facets[fnr], elnums);
+      ma -> GetFacetElements(facet, elnums);
       res(0) = elnums.Size();
     }
   };
@@ -2841,5 +3120,7 @@ namespace ngcomp
   
 static RegisterClassForArchive<BoundaryFromVolumeCoefficientFunction, CoefficientFunction> regbfvcf;
 static RegisterClassForArchive<Region> regregion;
+static RegisterClassForArchive<MixedRegion> regmixedregion;
+static RegisterClassForArchive<MixedRegionIndicatorCF, CoefficientFunction> regmixedregionindicator;
 
 }

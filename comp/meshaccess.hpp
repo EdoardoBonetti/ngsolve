@@ -33,6 +33,7 @@ namespace ngcomp
   class MeshAccess;
   class Ngs_Element;
   class Region;
+  class MixedRegion;
 
   class Ngs_Element : public netgen::Ng_Element
   {
@@ -228,6 +229,7 @@ namespace ngcomp
     Array<Array<IVec<2>>> periodic_node_pairs[3];
 
     DynamicTable<size_t> neighbours[4][4];
+    size_t neighbours_timestamp = 0;
     friend class Region;
   public:
     SimpleSignal updateSignal;
@@ -929,6 +931,9 @@ namespace ngcomp
     shared_ptr<CoefficientFunction> RegionCF(VorB vb, shared_ptr<CoefficientFunction> default_value,
                                              const Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>>& region_values);
 
+    shared_ptr<CoefficientFunction> RegionCF(shared_ptr<CoefficientFunction> default_value,
+                                             const Array<pair<Region, shared_ptr<CoefficientFunction>>>& region_values);
+
     shared_ptr<CoefficientFunction> MaterialCF(shared_ptr<CoefficientFunction> default_value,
                                                const Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>>& region_values)
     {
@@ -1054,12 +1059,16 @@ namespace ngcomp
     const shared_ptr<MeshAccess> & Mesh() const { return mesh; }
     void DoArchive(Archive& ar)
     { ar.Shallow(mesh) & vb & mask; }
+    // throws unless same mesh, same VorB, same mask size
+    NGS_DLL_HEADER void CheckCompatible (const Region & r2, const char * op) const;
     Region operator+ (const Region & r2) const
     {
+      CheckCompatible (r2, "+");
       return Region (mesh, vb, BitArray(*mask).Or(r2.Mask()));
     }
     Region operator- (const Region & r2) const
     {
+      CheckCompatible (r2, "-");
       return Region (mesh, vb, BitArray(*mask).And(BitArray(r2.Mask()).Invert()));
     }
     Region operator~ () const
@@ -1077,6 +1086,7 @@ namespace ngcomp
 
     Region operator* (const Region& r2) const
     {
+      CheckCompatible (r2, "*");
       return Region(mesh, vb, BitArray(*mask).And(r2.Mask()));
     }
 
@@ -1096,6 +1106,61 @@ namespace ngcomp
     {
       return mesh->Elements(vb)
         | filter([&](auto ei) { return mask->Test(mesh->GetElIndex(ei)); });
+    }
+  };
+
+
+  /*
+    Selection of regions of all codimensions, one mask per VorB.
+    Open: holds exactly the listed regions; Closure() adds lower-dimensional ones.
+  */
+  class MixedRegion
+  {
+    shared_ptr<MeshAccess> mesh;
+    std::array<shared_ptr<BitArray>,4> masks;
+  public:
+    MixedRegion() = default;
+    NGS_DLL_HEADER MixedRegion (const shared_ptr<MeshAccess> & amesh);   // empty
+    NGS_DLL_HEADER MixedRegion (const Region & reg);
+    // regions matching the name patterns
+    NGS_DLL_HEADER MixedRegion (const shared_ptr<MeshAccess> & amesh, const MixedRegionDescriptor & rd);
+    MixedRegion (const MixedRegion &) = default;
+
+    const shared_ptr<MeshAccess> & Mesh() const { return mesh; }
+    const BitArray & Mask (VorB vb) const { return *masks[vb]; }
+    BitArray & Mask (VorB vb) { return *masks[vb]; }
+    // own masks, a plain copy shares them
+    NGS_DLL_HEADER MixedRegion Copy () const;
+    NGS_DLL_HEADER Region operator[] (VorB vb) const;
+    NGS_DLL_HEADER bool Empty() const;
+    bool Contains (RegionId ri) const
+    {
+      auto & m = *masks[ri.VB()];
+      return ri.Nr() < m.Size() && m[ri.Nr()];
+    }
+
+    NGS_DLL_HEADER void CheckCompatible (const MixedRegion & r2, const char * op) const;
+    NGS_DLL_HEADER MixedRegion operator| (const MixedRegion & r2) const;
+    NGS_DLL_HEADER MixedRegion operator& (const MixedRegion & r2) const;
+    NGS_DLL_HEADER MixedRegion operator- (const MixedRegion & r2) const;
+    NGS_DLL_HEADER MixedRegion operator~ () const;
+    NGS_DLL_HEADER bool operator== (const MixedRegion & r2) const;
+    NGS_DLL_HEADER size_t Hash() const;
+
+    // incident regions one VorB down
+    NGS_DLL_HEADER MixedRegion Boundary() const;
+    // this plus all incident lower-dimensional regions
+    NGS_DLL_HEADER MixedRegion Closure() const;
+    // this plus all incident higher-dimensional regions
+    NGS_DLL_HEADER MixedRegion Star() const;
+    bool IsClosed() const { return *this == Closure(); }
+    // 1 on elements of the selected regions (any VorB), 0 elsewhere
+    NGS_DLL_HEADER shared_ptr<CoefficientFunction> IndicatorCF() const;
+
+    void DoArchive (Archive & ar)
+    {
+      ar.Shallow(mesh);
+      for (auto & m : masks) ar & m;
     }
   };
 
@@ -1121,20 +1186,10 @@ namespace ngcomp
     const Region& GetRegion() const { return reg; }
     shared_ptr<CoefficientFunction> GetCF() const { return cf; }
     
-    virtual bool DefinedOn (const ElementTransformation & trafo) override
-    {
-      if (reg.Contains(trafo.GetRegionId()))
-        return cf->DefinedOn(trafo);
-      return false;
-      /*
-      if(reg.VB() != trafo.VB())
-        return false;
-      int matindex = trafo.GetElementIndex();
-      if (reg.Mask().Test(matindex))
-        return cf->DefinedOn(trafo);
-      return false;
-      */
-    }
+    // cf is no listed input, so it is asked here
+    bool RestrictsDefinition () const override { return true; }
+    bool LocallyDefinedOn (const ElementTransformation & trafo) const override
+    { return reg.Contains(trafo.GetRegionId()) && cf->DefinedOn(trafo); }
 
 
     
@@ -1317,6 +1372,9 @@ namespace ngcomp
   
   shared_ptr<CoefficientFunction>
   MakeBoundaryFromVolumeCoefficientFunction  (shared_ptr<CoefficientFunction> avol_cf);
+
+  // the part of the region where cf is defined, one element per region index is asked
+  NGS_DLL_HEADER Region DefinedOnRegion (CoefficientFunction & cf, const Region & region);
 
   shared_ptr<CoefficientFunction>
   MakeTrafoCF(shared_ptr<CoefficientFunction> func,

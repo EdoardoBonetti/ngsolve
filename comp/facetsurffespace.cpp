@@ -1,6 +1,7 @@
 #include "facetsurffespace.hpp"
 
 #include "../fem/l2hofe.hpp"
+#include "../fem/h1lofe.hpp"
 #include "../fem/diffop_impl.hpp"
 #include "../fem/facethofe.hpp"
 #include <bdbequations.hpp>
@@ -16,14 +17,16 @@ namespace ngcomp
   class DiffOpIdFacet_ : public DiffOp<DiffOpIdFacet_<D> >
   {
   public:
+    using FiniteElementType = FacetVolumeFiniteElement<D>;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D;
   static constexpr int DIM_DMAT = 1;
   static constexpr int DIFFORDER = 0;
+  static constexpr bool ONLY_ON_FACETS = true;
     static IVec<0> GetDimensions() { return IVec<0>(); };
 
-    static bool SupportsVB (VorB checkvb) { return true; }
+    static bool SupportsVB (VorB checkvb) { return (checkvb==VOL) || (checkvb==BND); }
 
     typedef DiffOpIdFacetSurface<D> DIFFOP_TRACE;
     
@@ -42,14 +45,9 @@ namespace ngcomp
         }
       else
         {
-          // if (mip.BaseMappedIntegrationPoint::VB() == BND)
-          if (mip.IP().VB() == BND) 
-            {
-              const BaseScalarFiniteElement & fel = static_cast<const BaseScalarFiniteElement&> (bfel);
-              fel.CalcShape (mip.IP(), mat.Row(0));
-            }
-          else
-            throw Exception("cannot evaluate facet-fe inside element");
+          // boundary element (precondition: no volume points, see the context gate)
+          const BaseScalarFiniteElement & fel = static_cast<const BaseScalarFiniteElement&> (bfel);
+          fel.CalcShape (mip.IP(), mat.Row(0));
         }
     }
 
@@ -69,11 +67,13 @@ namespace ngcomp
   class DiffOpIdFacetSurface : public DiffOp<DiffOpIdFacetSurface<D> >
   {
   public:
+    using FiniteElementType = FacetVolumeFiniteElement<D-1>;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D-1;
   static constexpr int DIM_DMAT = 1;
   static constexpr int DIFFORDER = 0;
+  static constexpr bool ONLY_ON_FACETS = true;
     static IVec<0> GetDimensions() { return IVec<0>(); };
 
     static IntRange UsedDofs (const FiniteElement & fel, int facetnr)
@@ -84,16 +84,12 @@ namespace ngcomp
                                 MAT && mat, LocalHeap & lh)
     {
       int facetnr = mip.IP().FacetNr();
-      if (facetnr >= 0)
+      // precondition: a facet point, see the context gate
         {
           mat.AddSize(DIM_DMAT,bfel.GetNDof()) = 0.0;
           const FacetVolumeFiniteElement<D-1> & fel_facet = static_cast<const FacetVolumeFiniteElement<D-1>&> (bfel);
           fel_facet.Facet(facetnr).CalcShape(mip.IP(), 
                                              mat.Row(0).Range(fel_facet.GetFacetDofs(facetnr)));
-        }
-      else
-        {
-          throw Exception("cannot evaluate facet-fe inside element");
         }
     }
 
@@ -122,8 +118,6 @@ namespace ngcomp
 
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, apply simd");
           fel_facet.Facet(facetnr).Evaluate(mir.IR().Range(r.First(), r.Next()),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)),
                                             y.Row(0).Range(r));
@@ -138,8 +132,6 @@ namespace ngcomp
 
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, add trans simd");
           fel_facet.Facet(facetnr).AddTrans(mir.IR().Range(r.First(), r.Next()),
                                             y.Row(0).Range(r),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)));
@@ -164,6 +156,7 @@ namespace ngcomp
   class DiffOpIdFacetSurfaceBoundary : public DiffOp<DiffOpIdFacetSurfaceBoundary<D, FEL> >
   {
   public:
+    using FiniteElementType = FEL;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D-2;
@@ -200,11 +193,13 @@ namespace ngcomp
   class DiffOpGradFacetSurface : public DiffOp<DiffOpGradFacetSurface<D> >
   {
   public:
+    using FiniteElementType = FacetVolumeFiniteElement<D-1>;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D-1;
   static constexpr int DIM_DMAT = D;
   static constexpr int DIFFORDER = 1;
+  static constexpr bool ONLY_ON_FACETS = true;
 
     static string Name() { return "grad"; }
 
@@ -213,7 +208,7 @@ namespace ngcomp
                                 MAT && mat, LocalHeap & lh)
     {
       int facetnr = mip.IP().FacetNr();
-      if (facetnr >= 0)
+      // precondition: a facet point, see the context gate
         {
           HeapReset hr(lh);
           
@@ -228,10 +223,6 @@ namespace ngcomp
           */
           fel_facet.Facet(facetnr).CalcDShape(mip.IP(), dshaperef);
           mat.Cols(r) = Trans(mip.GetJacobianInverse()) * Trans(dshaperef);
-        }
-      else
-        {
-            throw Exception("cannot evaluate facet-fe inside element");
         }
     }
   };
@@ -310,14 +301,12 @@ namespace ngcomp
     if (ma->GetDimension() == 2)
       {
         //throw Exception("FacetSurfaceFESpace only implemented for 3d!");
-        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdFacet_<2>>>();
         evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdFacetSurface<2>>>();
         evaluator[BBND] = make_shared<T_DifferentialOperator<DiffOpIdFacetSurfaceBoundary<2>>>();
 	
       }
     else if (ma->GetDimension() == 3)
       {
-        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdFacet_<3>>>();
       	evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdFacetSurface<3>>>();
       	evaluator[BBND] = make_shared<T_DifferentialOperator<DiffOpIdFacetSurfaceBoundary<3>>>();
 
@@ -335,7 +324,14 @@ namespace ngcomp
             evaluator[vb] = make_shared<BlockDifferentialOperator> (evaluator[vb], dimension);
       }
 
-    additional_evaluators.Set ("dual", evaluator[VOL]);
+    shared_ptr<DifferentialOperator> dual;
+    if (ma->GetDimension() == 2)
+      dual = make_shared<T_DifferentialOperator<DiffOpIdFacet_<2>>>();
+    else
+      dual = make_shared<T_DifferentialOperator<DiffOpIdFacet_<3>>>();
+    if (dimension > 1)
+      dual = make_shared<BlockDifferentialOperator> (dual, dimension);
+    additional_evaluators.Set ("dual", dual);
     //additional_evaluators.Set ("dual", evaluator[BND]);
   }
   
@@ -457,25 +453,14 @@ namespace ngcomp
     switch(ei.VB())
       {
       case VOL:
-        {
-          SwitchET (ma->GetElType(ei), [&] (auto et) -> FiniteElement&
-                      {
-                        return *new (lh) DummyFE<et.ElementType()> ();
-                      });
-        }            
+        return NewTypedDummyFE<FacetVolumeDummyFE, ET_SEGM, ET_TRIG, ET_QUAD, ET_TET, ET_PRISM, ET_PYRAMID, ET_HEX> (ma->GetElType(ei), lh);
       case BND:
         {
 	  //FacetFE<ET_TRIG>* fet = 0;
 	  //FacetFE<ET_QUAD>* feq = 0;
 
     if (!DefinedOn (ei))
-      {
-        return
-          SwitchET (ma->GetElType(ei), [&] (auto et) -> FiniteElement&
-                      {
-                        return *new (lh) DummyFE<et.ElementType()> ();
-                      });
-      }
+      return NewTypedDummyFE<FacetVolumeDummyFE, ET_SEGM, ET_TRIG, ET_QUAD> (ma->GetElType(ei), lh);
 	  switch (ma->GetElType(ei))
 	    {
 	    case ET_TRIG: return T_GetFE<ET_TRIG>(ei.Nr(), lh);//fe = new (lh) FacetFE<ET_TRIG> (); break;
@@ -506,6 +491,11 @@ namespace ngcomp
 	{
 	  switch (ma->GetElType(ei))
 	    {
+	    case ET_POINT:
+              // 2D: the vertex dof of the facet space
+              if (GetEdgeDofs(vnums[0]).Size() == 1)
+                return *new (lh) FE_Point();
+              return *new (lh) ScalarDummyFE<ET_POINT> ();
 	    case ET_SEGM:
               {
                 auto fe1d = new (lh) L2HighOrderFE<ET_SEGM> ();
@@ -521,7 +511,7 @@ namespace ngcomp
 	  break;
 	}
       case BBBND:
-        //throw Exception("No BBBND GetFE implemented for FacetSurfaceFESpace");
+        // no evaluator for BBBND
 	return * new (lh) DummyFE<ET_POINT>();
 	break;
 

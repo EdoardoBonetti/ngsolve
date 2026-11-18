@@ -245,54 +245,17 @@ namespace ngcomp
   
   BilinearForm & BilinearForm :: AddIntegrator (shared_ptr<BilinearFormIntegrator> bfi)
   {
-
-    // check if diffops match space:
-    if (auto symbfi = dynamic_pointer_cast<SymbolicBilinearFormIntegrator>(bfi))
-      {
-        for (auto kind : { TRIAL, TEST })
-          for (auto proxy : symbfi->Proxies(kind))
-            {
-              auto space = GetSpace(kind);
-              auto proxyspace = proxy->GetFESpace();
-
-              if (space == proxyspace) break;
-              
-              if (proxyspace)
-                proxyspace = proxyspace->LowOrderFESpacePtr();
-              if (space == proxyspace) break;            
-              
-              static bool firstmsg = true;
-              if (firstmsg)
-                {
-                  cerr << "proxy not matching space, checking if it is working anyway" << endl;
-                  firstmsg = false;
-                }
-              
-              auto evaluator = proxy->Evaluator();
-              
-              try
-                {
-                  LocalHeap lh(1000*1000);
-                  IterateElements(*GetTrialSpace(), symbfi->VB(), lh,
-                                  [&](FESpace::Element el, LocalHeap& lh)
-                                  {
-                                    evaluator -> CheckElement(el.GetFE()); 
-                                  });
-                }
-              catch (Exception & e)
-                {
-                  e.Append ("\nproxy does not match space");
-                  throw e;
-                }
-            }
-      }
-
-    
     /*
     auto anydim = dynamic_pointer_cast<BilinearFormIntegratorAnyDim> (bfi);
     if (anydim) bfi = anydim->GetBFI (ma->GetDimension());
     */
-    bfi = FixDimension(bfi, fespace->GetSpatialDimension());
+    {
+      Array<shared_ptr<CoefficientFunction>> coefs(bfi->context_coefficients);
+      bfi = FixDimension(bfi, fespace->GetSpatialDimension());
+      if (!bfi->context_coefficients.Size()) bfi->context_coefficients = std::move(coefs);
+    }
+    CheckIntegratorContext (*bfi, CFContext::BILINEAR, GetTrialSpace(), GetTestSpace(), fespace->IsComplex());
+    if (!parts.Size()) gate_meshstamp = ma->GetTimeStamp();
     
     if (symmetric && bfi->IsSymmetric().IsFalse())
       throw Exception (string ("Adding non-symmetric integrator to symmetric bilinear-form\n")+
@@ -365,6 +328,31 @@ namespace ngcomp
 
   BilinearForm :: ~BilinearForm ()
   { ; }
+
+  void BilinearForm :: CheckBeforeAssemble () const
+  {
+    if (ma->GetTimeStamp() != gate_meshstamp)
+      {
+        for (auto & bfi : parts)
+          CheckIntegratorContext (*bfi, CFContext::BILINEAR, GetTrialSpace(), GetTestSpace(), fespace->IsComplex());
+        gate_meshstamp = ma->GetTimeStamp();
+      }
+    // the element loops run over the VorBs with integrators, skeleton terms over volume elements
+    for (VorB vb : { VOL, BND, BBND, BBBND })
+      if (VB_parts[vb].Size() || (vb == VOL && (facetwise_skeleton_parts[VOL].Size() || facetwise_skeleton_parts[BND].Size() ||
+                                                elementwise_skeleton_parts.Size())))
+        for (auto space : { GetTrialSpace(), GetTestSpace() })
+          if (space) space->CheckDofConsistency(vb);
+  }
+  
+  void BilinearForm :: CheckDGCoupling () const
+  {
+    if (diagonal || !facetwise_skeleton_parts[VOL].Size()) return;   // a diagonal has no couplings
+    for (auto space : { GetTrialSpace(), GetTestSpace() })
+      if (!space->UsesDGCoupling())
+        throw Exception ("interior skeleton terms (dx(skeleton=True)) need the matrix couplings across facets: create " +
+                         space->GetClassName() + " with dgjumps=True, or use the form only for Apply");
+  }
 
   void BilinearForm :: SetPrint (bool ap)
   { 
@@ -644,12 +632,21 @@ namespace ngcomp
   
   void BilinearForm :: SetPreconditioner (Preconditioner * pre)
   {
+    if (!pre)
+      throw Exception ("SetPreconditioner: preconditioner is None");
     // cout << "SetPreconditioner, type fes = " << typeid(*fespace).name() << ", type pre = " << typeid(*pre).name() << endl;
     if (preconditioners.Contains(pre))
       throw Exception (string("preconditioner ")+typeid(*pre).name()+ " already registered in bfa");
     if (pre->GetFlags().GetDefineFlag("not_register_for_auto_update"))
       throw Exception (string("'not_register_for_auto_update' set, but preconditioner") + typeid(*pre).name() +" registers anyway");
     preconditioners.Append (pre);
+  }
+
+  void BilinearForm :: CheckMatrix (int level) const
+  {
+    if (level < 0 || size_t(level) >= mats.Size() || !mats[level])
+      throw Exception ("BilinearForm '" + GetName() + "': matrix" + (level >= 0 && size_t(level)+1 < mats.Size() ? " on level " + ToString(level) : string("")) +
+                       " not available, call Assemble first");
   }
 
   void BilinearForm :: UnsetPreconditioner (Preconditioner* pre)
@@ -687,7 +684,7 @@ namespace ngcomp
     for (auto seg : se_groups)
       maxind += seg -> GetNElements();
     
-    if (fespace->UsesDGCoupling()) maxind += nf;
+    if (fespace->UsesDGCoupling() || (fespace2 && fespace2->UsesDGCoupling())) maxind += nf;
     
 
     TableCreator<int> creator(maxind);
@@ -989,6 +986,7 @@ namespace ngcomp
   {
     if (mats.Size() == ma->GetNLevels())
       return;
+    CheckBeforeAssemble();
 
 
     if (nonassemble)
@@ -1563,14 +1561,6 @@ namespace ngcomp
             vnums2 = ma->GetElVertices (ei2);
             if (fac2 != i)   // periodic facet pair: same facet coordinates on both sides
               ma->MapPeriodicFacetVertices (fac2, vnums2);
-            if(fel1.GetNDof() != dnums1.Size() || ((elnums.Size()>1) && (fel2.GetNDof() != dnums2.Size() )))
-            {
-              cout << "facet, neighbouring fel(1): GetNDof() = " << fel1.GetNDof() << endl;
-              cout << "facet, neighbouring fel(2): GetNDof() = " << fel2.GetNDof() << endl;
-              cout << "facet, neighbouring fel(1): dnums.Size() = " << fel1.GetNDof() << endl;
-              cout << "facet, neighbouring fel(2): dnums.Size() = " << fel2.GetNDof() << endl;
-              throw Exception ( "Inconsistent number of degrees of freedom " );
-            }
 
             FlatVector<SCAL> elveclin(dnums.Size() * fespace->GetDimension(),lh);
             if (lin)
@@ -2008,25 +1998,7 @@ namespace ngcomp
     timestamp = ++global_timestamp;
     
     mattimer_checkintegrators.Start();
-    // check if integrators fit to space
-    for (VorB vb : ALL_VB)
-      {
-	for(auto bfi : VB_parts[vb])
-	  {
-            /*
-            // does nothing for symbolic integrators anyway
-	    IterateElements
-	      (*fespace,vb,clh, [&] (FESpace::Element el, LocalHeap & lh)
-	       {
-		 if(bfi->DefinedOn(el.GetIndex()) && bfi->DefinedOnElement(el.Nr()))
-		   bfi->CheckElement(el.GetFE());
-	       });
-            */
-	    if(bfi->VB()==VOL && bfi->SkeletonForm())
-	      if (!fespace->UsesDGCoupling())
-		throw Exception("FESpace is not suitable for those integrators (try -dgjumps)");
-	  }
-      }
+    CheckDGCoupling();
     mattimer_checkintegrators.Stop();    
     
     try
@@ -2073,7 +2045,7 @@ namespace ngcomp
             size_t gcnt = 0; //global count (for all cases)
             
             for (auto pre : preconditioners)
-              pre -> InitLevel(fespace->GetFreeDofs(eliminate_internal));
+              pre -> InitLevel(pre->GetFreeDofs(eliminate_internal));
 
 	    mattimer1a.Stop();
 
@@ -2193,15 +2165,6 @@ namespace ngcomp
                          const ElementTransformation & eltrans = ma->GetTrafo (el, lh);
                          FlatArray<int> dnums = el.GetDofs();
                          
-                         if (fel.GetNDof() != dnums.Size() && !fespace->NeedsDofTransformation())
-                           {
-                             *testout << "Info from finite element: " << endl;
-                             fel.Print (*testout);
-                             (*testout) << "fel::GetNDof() = " << fel.GetNDof() << endl;
-                             (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                             (*testout) << "dnums = " << dnums << endl;
-                             throw Exception ( string("Inconsistent number of degrees of freedom, vb="+ToString(vb)+" fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                           }
                          
                          int elmat_size = fel.GetNDof()*fespace->GetDimension();
                          FlatMatrix<SCAL> sum_elmat(elmat_size, lh);
@@ -2416,13 +2379,6 @@ namespace ngcomp
                                  ElementTransformation & seltrans = ma->GetTrafo (sei, lh);
                                  
                                  fespace->GetDofNrs (ei1, dnums);
-                                 if(fel.GetNDof() != dnums.Size())
-                                   {
-                                     (*testout) << "Surface fel::GetNDof() = " << fel.GetNDof() << endl;
-                                     (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                                     (*testout) << "dnums = " << dnums << endl;
-                                     throw Exception ( string("Inconsistent number of degrees of freedom Surface fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                                   }
 
                                  /*
                                  for (int j = 0; j < NumIntegrators(); j++)
@@ -2505,14 +2461,6 @@ namespace ngcomp
                              vnums2 = ma->GetElVertices (ei2);
                              if (facet2 != fnums1[facnr1])   // periodic facet pair: same facet coordinates on both sides
                                ma->MapPeriodicFacetVertices (facet2, vnums2);
-                             if(fel1.GetNDof() != dnums1.Size() || ((elnums.Size()>1) && (fel2.GetNDof() != dnums2.Size() )))
-                               {
-                                 cout << "facet, neighbouring fel(1): GetNDof() = " << fel1.GetNDof() << endl;
-                                 cout << "facet, neighbouring fel(2): GetNDof() = " << fel2.GetNDof() << endl;
-                                 cout << "facet, neighbouring fel(1): dnums.Size() = " << fel1.GetNDof() << endl;
-                                 cout << "facet, neighbouring fel(2): dnums.Size() = " << fel2.GetNDof() << endl;
-                                 throw Exception ( "Inconsistent number of degrees of freedom " );
-                               }
                              /*
                              for (int j = 0; j < NumIntegrators(); j++)
                                {
@@ -2704,13 +2652,6 @@ namespace ngcomp
                           ElementTransformation & seltrans = ma->GetTrafo (sei, lh);
                               
                           fespace->GetDofNrs (ei, dnums);
-                          if(fel.GetNDof() != dnums.Size())
-                            {
-                              (*testout) << "Surface fel::GetNDof() = " << fel.GetNDof() << endl;
-                              (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                              (*testout) << "dnums = " << dnums << endl;
-                              throw Exception ( string("Inconsistent number of degrees of freedom Surface fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                            }
 
                           /*
                             for (int j = 0; j < NumIntegrators(); j++)
@@ -3134,24 +3075,6 @@ namespace ngcomp
                         if (fac2 != i)   // periodic facet pair: same facet coordinates on both sides
                           ma->MapPeriodicFacetVertices (fac2, vnums2);
 
-                        bool inconsistent_ndof = false;
-                        inconsistent_ndof |= fel1_test.GetNDof() != dnums1_test.Size();
-                        inconsistent_ndof |= fel2_test.GetNDof() != dnums2_test.Size();
-                        inconsistent_ndof |= fel1_trial.GetNDof() != dnums1_trial.Size();
-                        inconsistent_ndof |= fel2_trial.GetNDof() != dnums2_trial.Size();
-                        
-                        if(inconsistent_ndof)
-                        {
-                          cout << "facet, neighbouring fel(1): Trial NDof() = " << fel1_trial.GetNDof() << endl;
-                          cout << "facet, neighbouring fel(1): Test NDof() = " << fel1_test.GetNDof() << endl;
-                          cout << "facet, neighbouring fel(2): Trial NDof() = " << fel2_trial.GetNDof() << endl;
-                          cout << "facet, neighbouring fel(2): Test NDof() = " << fel2_test.GetNDof() << endl;
-                          cout << "facet, neighbouring fel(1): dnums1_trial.Size() = " << dnums1_trial.Size() << endl;
-                          cout << "facet, neighbouring fel(1): dnums1_test.Size() = " << dnums1_test.Size() << endl;
-                          cout << "facet, neighbouring fel(2): dnums2_trial.Size() = " << dnums2_trial.Size() << endl;
-                          cout << "facet, neighbouring fel(2): dnums2_test.Size() = " << dnums2_test.Size() << endl;
-                          throw Exception ( "Inconsistent number of degrees of freedom " );
-                        }
 
                         for (auto & bfi : facetwise_skeleton_parts[VOL])
                         {
@@ -3343,21 +3266,6 @@ namespace ngcomp
                         fespace->GetDofNrs (ei, dnums_trial);
                         fespace2->GetDofNrs (ei, dnums_test);
 
-                        bool inconsistent_ndof = false;
-                        inconsistent_ndof |= fel_test.GetNDof() != dnums_test.Size();
-                        inconsistent_ndof |= fel_trial.GetNDof() != dnums_trial.Size();
-
-
-                          //if(fel.GetNDof() != dnums.Size())
-                          if(inconsistent_ndof)
-                            {
-                              (*testout) << "Surface fel::GetNDof() = " << fel.GetNDof() << endl;
-                              (*testout) << "dnums_test.Size() = " << dnums_test.Size() << endl;
-                              (*testout) << "dnums test = " << endl << dnums_test << endl;
-                              (*testout) << "dnums_trial.Size() = " << dnums_trial.Size() << endl;
-                              (*testout) << "dnums trial = " << endl << dnums_trial << endl;
-                              throw Exception ( string("Inconsistent number of degrees of freedom Surface!") );
-                            }
 
                           /*
                             for (int j = 0; j < NumIntegrators(); j++)
@@ -3686,6 +3594,7 @@ namespace ngcomp
                                                       LocalHeap & clh, 
                                                       bool reallocate)
   {
+    this->CheckBeforeAssemble();
     static Timer timer ("Assemble Linearization");
     static Timer timerspecial ("Assemble Linearization - SpecialElements");
     static Timer<> timers[4] = {
@@ -3704,22 +3613,25 @@ namespace ngcomp
     auto low_order_restriction = GetTrialSpace()->LowOrderRestriction();
     if (low_order_bilinear_form && low_order_restriction)
       {
-        auto coarsevec = low_order_restriction->CreateColVector();
+        // the restriction is a range of dofs, the entry size comes from the space
+        auto coarsevec = low_order_bilinear_form->CreateRowVector();
         coarsevec = *low_order_restriction*lin;
         low_order_bilinear_form -> AssembleLinearization(coarsevec, clh, reallocate);
       }
 
 
     
+    if (!nonassemble)
+      CheckDGCoupling();
+    
     if (nonassemble) {
       shared_ptr<BaseMatrix> app =
         make_shared<LinearizedBilinearFormApplication> (dynamic_pointer_cast<BilinearForm>(this->shared_from_this()), &lin, clh);
       if (fespace->IsParallel())
         app = make_shared<ParallelMatrix> (app, GetTrialSpace()->GetParallelDofs(), GetTestSpace()->GetParallelDofs(), C2D);
-      if (this->mats.Size() < this->ma->GetNLevels())
-	mats.Append (app);
-      else // we might be using a different vector now
-	mats.Last() = app;
+      // we might be using a different vector now
+      mats.SetSize(this->ma->GetNLevels());
+      mats.Last() = app;
       return;
     }
 
@@ -3760,7 +3672,7 @@ namespace ngcomp
             cout << IM(3) << "Assemble linearization" << endl;
 
             for (auto pre : preconditioners)
-              pre -> InitLevel(fespace->GetFreeDofs(eliminate_internal));
+              pre -> InitLevel(pre->GetFreeDofs(eliminate_internal));
 
             for (VorB vb : ALL_VB)
               {
@@ -3787,15 +3699,6 @@ namespace ngcomp
                      const ElementTransformation & eltrans = ma->GetTrafo (el, lh);
                      FlatArray<int> dnums = el.GetDofs();
 
-                     if (fel.GetNDof() != dnums.Size() && !fespace->NeedsDofTransformation())
-                       {
-                         *testout << "Info from finite element: " << endl;
-                         fel.Print (*testout);
-                         (*testout) << "fel::GetNDof() = " << fel.GetNDof() << endl;
-                         (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                         (*testout) << "dnums = " << dnums << endl;
-                         throw Exception ( string("Inconsistent number of degrees of freedom, vb="+ToString(vb)+" fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                       }
 
                      // other than in DoAssemble, also without check_unused
                      for (auto d : dnums)
@@ -3928,13 +3831,6 @@ namespace ngcomp
                                  svnums = ma->GetElVertices (sei);
                                  ElementTransformation & seltrans = ma->GetTrafo (sei, lh);
 
-                                 if (fel.GetNDof() != dnums.Size())
-                                   {
-                                     (*testout) << "Surface fel::GetNDof() = " << fel.GetNDof() << endl;
-                                     (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                                     (*testout) << "dnums = " << dnums << endl;
-                                     throw Exception ( string("Inconsistent number of degrees of freedom Surface fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                                   }
 
                                  for (auto & bfi : facetwise_skeleton_parts[BND])
                                    {
@@ -4645,6 +4541,7 @@ namespace ngcomp
                                            const BaseVector & x,
                                            BaseVector & y, LocalHeap & clh) const
   {
+    this->CheckBeforeAssemble();
     if (geom_free_parts.Size())
       AddMatrixGF(val, x, y, false, clh);
     
@@ -4952,14 +4849,6 @@ namespace ngcomp
                            ElementTransformation & seltrans = ma->GetTrafo (sei, lh);
                            
                            fespace->GetDofNrs (ei1, dnums);
-                           if(fel.GetNDof() != dnums.Size())
-                             {
-
-                               (*testout) << "fel::GetNDof() = " << fel.GetNDof() << endl;
-                               (*testout) << "dnums.Size() = " << dnums.Size() << endl;
-                               (*testout) << "dnums = " << dnums << endl;
-                               throw Exception ( string("Inconsistent number of degrees of freedom Surface fel::GetNDof() = ") + ToString(fel.GetNDof()) + string(" != dnums.Size() = ") + ToString(dnums.Size()) + string("!") );
-                             }
                            
                            
                            for (auto & bfi : elementwise_skeleton_parts)
@@ -5007,14 +4896,6 @@ namespace ngcomp
                        if (facet2 != facet)   // periodic facet pair: same facet coordinates on both sides
                          ma->MapPeriodicFacetVertices (facet2, vnums2);
                        
-                       if(fel1.GetNDof() != dnums1.Size() || ((elnums.Size()>1) && (fel2.GetNDof() != dnums2.Size() )))
-                         {
-                           cout << "facet, neighbouring fel(1): GetNDof() = " << fel1.GetNDof() << endl;
-                           cout << "facet, neighbouring fel(2): GetNDof() = " << fel2.GetNDof() << endl;
-                           cout << "facet, neighbouring fel(1): dnums.Size() = " << dnums1.Size() << endl;
-                           cout << "facet, neighbouring fel(2): dnums.Size() = " << dnums2.Size() << endl;
-                           throw Exception ( "Inconsistent number of degrees of freedom " );
-                         }
                        
                        Array<int> dnums(fel1.GetNDof()+fel2.GetNDof(), lh);
                        /*
@@ -6165,6 +6046,7 @@ namespace ngcomp
                                                           const BaseVector & x,
                                                           BaseVector & y, LocalHeap & lh) const
   {
+    this->CheckBeforeAssemble();
     if (!MixedSpaces())
       
       {
@@ -6293,6 +6175,7 @@ namespace ngcomp
   template <class SCAL>
   double S_BilinearForm<SCAL> :: Energy (const BaseVector & x, LocalHeap & lh) const
   {
+    this->CheckBeforeAssemble();
     static Timer t("BilinearForm::Energy"); RegionTimer reg(t);
     
     double energy = 0.0;
@@ -6713,7 +6596,8 @@ namespace ngcomp
       mat = make_shared<ParallelMatrix> (mat, this->GetTrialSpace()->GetParallelDofs(),
 					 this->GetTestSpace()->GetParallelDofs());
     
-    this->mats.Append (mat);
+    this->mats.SetSize(this->ma->GetNLevels());
+    this->mats.Last() = mat;
 
     // delete graph;
 
@@ -7004,7 +6888,8 @@ namespace ngcomp
     if (this->GetFESpace()->IsParallel())
       mat = make_shared<ParallelMatrix> (mat, this->GetTrialSpace()->GetParallelDofs(),
                                          this->GetTestSpace()->GetParallelDofs());
-    this->mats.Append (mat);
+    this->mats.SetSize(this->ma->GetNLevels());
+    this->mats.Last() = mat;
   }
 
   /*
@@ -7402,9 +7287,15 @@ namespace ngcomp
         {
           auto prolMat = prol->CreateProlongationMatrix (finelevel);
           
-          if (prolMat)					  
-            mats[finelevel-1] = dynamic_cast< const BaseSparseMatrix& >(GetMatrix(finelevel)).
-              Restrict(*prolMat,dynamic_pointer_cast<BaseSparseMatrix>(GetMatrixPtr(finelevel-1)));
+          if (prolMat)
+            {
+              auto & fmat = dynamic_cast< const BaseSparseMatrix& >(GetMatrix(finelevel));
+              auto cmat = fmat.Restrict(*prolMat,dynamic_pointer_cast<BaseSparseMatrix>(GetMatrixPtr(finelevel-1)));
+              // P^T A P keeps the flags (pardiso reads symmetric storage from IsSymmetric)
+              cmat->SetSymmetric (fmat.IsSymmetric());
+              cmat->SetSPD (fmat.IsSPD());
+              mats[finelevel-1] = cmat;
+            }
         }
   }
 

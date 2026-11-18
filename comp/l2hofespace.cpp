@@ -79,6 +79,7 @@ namespace ngcomp
   class DiffOpNormal : public DiffOp<DiffOpNormal<D> >
   {
   public:
+    using FiniteElementType = ScalarFiniteElement<D>;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D;
@@ -1341,7 +1342,7 @@ global system.
             return SwitchET<ET_POINT,ET_SEGM,ET_TRIG,ET_QUAD>
               (eltype,
                [&alloc] (auto et) -> FiniteElement&
-               { return * new (alloc) DummyFE<et.ElementType()>; });
+               { return * new (alloc) ScalarDummyFE<et.ElementType()>; });
           }
         catch (const Exception& e)
           {
@@ -1555,8 +1556,8 @@ global system.
 	if (ma->GetDimension() == 2 && ni.GetType() == NT_FACE)
 	  {
 	    Array<int> elnr;
-	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (auto sel = ma->GetNode<2>(ni.GetNr()).surface_el; sel >= 0) elnr.Append(sel);   // 2D: face -> element
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 	      order_inner[elnr[0]] = order;
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -1573,8 +1574,8 @@ global system.
 	if (ma->GetDimension() == 2 && ni.GetType() == NT_FACE)
 	  {
 	    Array<int> elnr;
-	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (auto sel = ma->GetNode<2>(ni.GetNr()).surface_el; sel >= 0) elnr.Append(sel);   // 2D: face -> element
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 	      return order_inner[elnr[0]][0];
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -2088,6 +2089,8 @@ global system.
   shared_ptr<BaseMatrix> L2HighOrderFESpace ::
   GetTraceOperator (shared_ptr<FESpace> tracespace, bool avg) const
   {
+    if (tracespace->GetMeshAccess() != ma)
+      throw Exception ("TraceOperator: trace space is defined on another mesh");
     LocalHeap lh(1000000);
     Array<int> classnr(ma->GetNE());
     ma->IterateElements
@@ -2135,6 +2138,8 @@ global system.
             ElementId ei(VOL, elclass_inds[i]);
             GetDofNrs(ei, dnumsx);
             tracespace->GetDofNrs(ei, dnumsy);
+            if (dnumsx.Size() != felx.GetNDof() || dnumsy.Size() != trace_op_x.Height())
+              throw Exception ("TraceOperator: trace space " + tracespace->GetClassName() + " does not match the element traces of " + GetClassName());
             xdofs[i] = dnumsx;
             ydofs[i] = dnumsy;
 
@@ -2201,6 +2206,10 @@ global system.
         // auto & trafo = GetMeshAccess()->GetTrafo(ei, lh);
 
         Matrix<> trace_op_x = GetTraceMatrix (felx);
+        Array<DofId> tracedofs;
+        if (tracespace.GetMeshAccess() == ma) tracespace.GetDofNrs(ei, tracedofs);
+        if (tracespace.GetMeshAccess() != ma || tracedofs.Size() != trace_op_x.Height())
+          throw Exception ("GetTrace: trace space " + tracespace.GetClassName() + " does not match the element traces of " + GetClassName());
 
         Matrix<> temp_x(elclass_inds.Size(), trace_op_x.Width());
         Matrix<> temp_trace(elclass_inds.Size(), trace_op_x.Height());
@@ -2270,6 +2279,10 @@ global system.
         // auto & trafo = GetMeshAccess()->GetTrafo(ei, lh);
 
         Matrix<> trace_op_x = GetTraceMatrix (felx);
+        Array<DofId> tracedofs;
+        if (tracespace.GetMeshAccess() == ma) tracespace.GetDofNrs(ei, tracedofs);
+        if (tracespace.GetMeshAccess() != ma || tracedofs.Size() != trace_op_x.Height())
+          throw Exception ("GetTrace: trace space " + tracespace.GetClassName() + " does not match the element traces of " + GetClassName());
 
         Matrix<> temp_x(elclass_inds.Size(), trace_op_x.Width());
         Matrix<> temp_trace(elclass_inds.Size(), trace_op_x.Height());
@@ -2311,6 +2324,7 @@ global system.
   class DiffOpSurfaceGradient : public DiffOp<DiffOpSurfaceGradient<D, FEL> >
   {
   public:
+    using FiniteElementType = FEL;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D-1;
@@ -2408,33 +2422,37 @@ global system.
 
     if (!dual_mapping)
       {
-        if (ma->GetDimension() == 2)
+        if (ma->GetDimension() == 1)
+          {
+            // boundary points: no surface gradient
+            evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundary<1>>>();
+            additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradient<1>>>());
+          }
+        else if (ma->GetDimension() == 2)
           {
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundary<2>>>();
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpId<2>>>(); // for dimension
-            flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradient<2>>>(); // to avoid exception "grad does not exist"
             flux_evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpSurfaceGradient<2>>>();
             additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradient<2>>>());
           }
         else
           {
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundary<3>>>();
-            flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradient<3>>>(); // to avoid exception "grad does not exist"
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpId<3>>>(); // for dimension
             flux_evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpSurfaceGradient<3>>>();
             additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradient<3>>>());
           }
       }
     else
       {
-        if (ma->GetDimension() == 2)
+        if (ma->GetDimension() == 1)
           {
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdDual<2,2>>>(); // for dimension
+            evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdDual<0,1>>>();
+          }
+        else if (ma->GetDimension() == 2)
+          {
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdDual<1,2>>>();
           }
         if (ma->GetDimension() == 3)
           {
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdDual<3,3>>>(); // for dimension
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdDual<2,3>>>();
           }
       }
@@ -2468,14 +2486,18 @@ global system.
     shared_ptr<DifferentialOperator> dual;
     if (dual_mapping)
       {
-        if (ma->GetDimension() == 2)
+        if (ma->GetDimension() == 1)
+          dual = make_shared<T_DifferentialOperator<DiffOpIdBoundary<1>>>();
+        else if (ma->GetDimension() == 2)
           dual = make_shared<T_DifferentialOperator<DiffOpIdBoundary<2>>>();
         else
           dual = make_shared<T_DifferentialOperator<DiffOpIdBoundary<3>>>();
       }
     else
       {
-        if (ma->GetDimension() == 2)
+        if (ma->GetDimension() == 1)
+          dual = make_shared<T_DifferentialOperator<DiffOpIdDual<0,1>>>();
+        else if (ma->GetDimension() == 2)
           dual = make_shared<T_DifferentialOperator<DiffOpIdDual<1,2>>>();
         else
           dual = make_shared<T_DifferentialOperator<DiffOpIdDual<2,3>>>();
@@ -2569,6 +2591,9 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
 	IVec<3> pi = order_inner[i];
 	switch (ma->GetElType(ElementId(BND, i)))
 	  {
+	  case ET_POINT:
+	    ndof += 1;
+	    break;
 	  case ET_SEGM:
 	    ndof += pi[0]+1;
 	    break;
@@ -2623,7 +2648,7 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
 	  {
 	    Array<int> elnr;
 	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 	      order_inner[elnr[0]] = order;
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -2641,7 +2666,7 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
 	  {
 	    Array<int> elnr;
 	    ma->GetFacetSurfaceElements(ni.GetNr(),elnr);
-	    if (elnr[0] < order_inner.Size())
+	    if (elnr.Size() && elnr[0] < order_inner.Size())
 	      return order_inner[elnr[0]][0];
 	  }
         else if (ni.GetNr() < order_inner.Size())
@@ -2656,6 +2681,8 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
   {
     if (ei.VB() == BND && DefinedOn(ei))
       {
+        if (ma->GetDimension() == 1)
+          return * new (lh) L2HighOrderFE<ET_POINT> (0);   // one value per point, any order
         if (ma->GetDimension() == 2)
           {
             DGFiniteElement<ET_SEGM> * fe1d = 0;
@@ -4243,6 +4270,188 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
     }
   };
 
+
+  // dual shapes of the mapped VectorL2: contragredient mapping of the reference
+  // polynomials, piola: sgn(J) F^{-T} B^{-T} e_k psi_i, covariant: 1/|J| F B^{-T} e_k psi_i,
+  // so that the dual pairing is the reference mass on every element
+  template <int D, bool PIOLA>
+  class DiffOpVectorL2MappedDual : public DiffOp<DiffOpVectorL2MappedDual<D,PIOLA>>
+  {
+  public:
+    static constexpr int DIM = 1;
+    static constexpr int DIM_SPACE = D;
+    static constexpr int DIM_ELEMENT = D;
+    static constexpr int DIM_DMAT = D;
+    static constexpr int DIFFORDER = 0;
+    using FiniteElementType = VectorFiniteElement;
+    using TRAFO = conditional_t<PIOLA, PiolaBasisTrafo, CovariantBasisTrafo>;
+
+    static string Name() { return "dual"; }
+
+    static Mat<D> BInvT (const FiniteElement & fel)
+    {
+      Mat<D> B = GetBasis<TRAFO,D>(fel);
+      return Trans(Inv(B));
+    }
+
+    template <typename MIP>
+    static auto Trafo (const MIP & mip)
+    {
+      using T = decay_t<decltype(mip.GetJacobiDet())>;
+      Mat<D,D,T> m;
+      if constexpr (PIOLA)
+        m = (mip.GetJacobiDet()/mip.GetMeasure()) * Trans(mip.GetJacobianInverse());
+      else
+        m = (1.0/mip.GetMeasure()) * mip.GetJacobian();
+      return m;
+    }
+
+    template <typename FEL, typename MIP, typename MAT>
+    static void GenerateMatrix (const FEL & bfel, const MIP & mip,
+                                MAT && mat, LocalHeap & lh)
+    {
+      auto & fel = static_cast<const VectorFiniteElement&> (bfel);
+      mat.AddSize(D, bfel.GetNDof()) = 0.0;
+      auto & feli = static_cast<const BaseScalarFiniteElement&> (fel[0]);
+      for (int i = 0; i < D; i++)
+        feli.CalcShape (mip.IP(), mat.Row(i).Range(fel.GetRange(i)));
+      Mat<D> trafo = Trafo(mip);
+      trafo = trafo * BInvT(bfel);
+      for (int i = 0; i < D*feli.GetNDof(); i++)
+        {
+          Vec<D> hv = mat.Col(i);
+          mat.Col(i) = trafo * hv;
+        }
+    }
+
+    static void GenerateMatrixSIMDIR (const FiniteElement & bfel,
+                                      const SIMD_BaseMappedIntegrationRule & bmir,
+                                      BareSliceMatrix<SIMD<double>> mat)
+    {
+      auto & mir = static_cast<const SIMD_MappedIntegrationRule<D,D>&> (bmir);
+      Mat<D> binvt = BInvT(bfel);
+      auto & fel = static_cast<const VectorFiniteElement&> (bfel);
+      auto & feli = static_cast<const BaseScalarFiniteElement&> (fel[0]);
+
+      size_t ndofi = feli.GetNDof();
+      auto scalmat = mat.Rows( (D*D-1)*ndofi, D*D*ndofi);
+      feli.CalcShape (mir.IR(), scalmat);
+
+      for (auto i_ip : Range(mir))
+        {
+          Mat<D,D,SIMD<double>> trafo = Trafo(mir[i_ip]);
+          trafo = trafo * binvt;
+          auto col = mat.Col(i_ip);
+          auto scalcol = scalmat.Col(i_ip);
+          size_t base = 0;
+          for (size_t k = 0; k < D; k++)
+            for (size_t i = 0; i < ndofi; i++, base += D)
+              col.Range(base, base+D) = scalcol(i) * trafo.Col(k);
+        }
+    }
+  };
+
+
+  // element of the mapped VectorL2: Interpolate by the mapped dual functionals,
+  // the duality matrix is reference mass x I
+  template <int D>
+  class VectorL2MappedFE : public VectorFiniteElement
+  {
+    bool piola;
+  public:
+    VectorL2MappedFE (const FiniteElement & ascalar_fe, bool apiola)
+      : VectorFiniteElement(ascalar_fe, D), piola(apiola) { }
+
+    Mat<D> BInv () const
+    {
+      Mat<D> B = piola ? GetBasis<PiolaBasisTrafo,D>(*this) : GetBasis<CovariantBasisTrafo,D>(*this);
+      return Inv(B);
+    }
+
+    // pullback to reference coefficients: piola: B^{-1} J F^{-1} u, covariant: B^{-1} F^T u
+    template <typename MIP, typename T>
+    Vec<D,T> PullBack (const MIP & mip, const Mat<D> & binv, Vec<D,T> u) const
+    {
+      Vec<D,T> r;
+      if (piola)
+        r = mip.GetJacobiDet() * (mip.GetJacobianInverse() * u);
+      else
+        r = Trans(mip.GetJacobian()) * u;
+      Vec<D,T> res;
+      for (int k = 0; k < D; k++)
+        {
+          T sum = 0.0;
+          for (int j = 0; j < D; j++) sum += binv(k,j) * r(j);
+          res(k) = sum;
+        }
+      return res;
+    }
+
+    void Interpolate (const ElementTransformation & trafo,
+                      const CoefficientFunction & func, SliceMatrix<> coefs,
+                      LocalHeap & lh, int bonus_intorder = 0) const override
+    {
+      if (func.Dimension() != D)
+        throw Exception("Dimensions do not match.");
+      HeapReset hr(lh);
+      auto & feli = static_cast<const BaseScalarFiniteElement&> (scalar_fe);
+      size_t nd = feli.GetNDof();
+      Mat<D> binv = BInv();
+      FlatMatrix<> c(D, nd, lh);
+      c = 0.0;
+      try
+        {
+          SIMD_IntegrationRule ir(ElementType(), 2*Order()+bonus_intorder);
+          auto & mir = static_cast<const SIMD_MappedIntegrationRule<D,D>&> (trafo(ir, lh));
+          FlatMatrix<SIMD<double>> vals(D, ir.Size(), lh);
+          func.Evaluate (mir, vals);
+          for (size_t i = 0; i < ir.Size(); i++)
+            vals.Col(i) = ir[i].Weight() * PullBack (mir[i], binv, Vec<D,SIMD<double>>(vals.Col(i)));
+          for (int k = 0; k < D; k++)
+            feli.AddTrans (ir, vals.Row(k), c.Row(k));
+        }
+      catch (const ExceptionNOSIMD &)
+        {
+          c = 0.0;
+          IntegrationRule ir(ElementType(), 2*Order()+bonus_intorder);
+          auto & mir = static_cast<const MappedIntegrationRule<D,D>&> (trafo(ir, lh));
+          FlatMatrix<> vals(ir.Size(), D, lh);
+          func.Evaluate (mir, vals);
+          for (size_t i = 0; i < ir.Size(); i++)
+            vals.Row(i) = ir[i].Weight() * PullBack (mir[i], binv, Vec<D>(vals.Row(i)));
+          FlatVector<> hc(nd, lh);
+          for (int k = 0; k < D; k++)
+            {
+              feli.EvaluateTrans (ir, vals.Col(k), hc);
+              c.Row(k) = hc;
+            }
+        }
+      FlatVector<> diag(nd, lh);
+      feli.GetDiagMassMatrix (diag);
+      for (int k = 0; k < D; k++)
+        for (size_t i = 0; i < nd; i++)
+          coefs(k*nd+i, 0) = c(k,i) / diag(i);
+    }
+
+    bool SolveDuality (SliceMatrix<> x, LocalHeap & lh) const override
+    {
+      auto & feli = static_cast<const BaseScalarFiniteElement&> (scalar_fe);
+      size_t nd = feli.GetNDof();
+      HeapReset hr(lh);
+      FlatVector<> diag(nd, lh);
+      feli.GetDiagMassMatrix (diag);
+      for (int k = 0; k < D; k++)
+        for (size_t i = 0; i < nd; i++)
+          x.Row(k*nd+i) *= 1.0/diag(i);
+      return true;
+    }
+
+    bool SolveDualityTrans (SliceMatrix<> x, LocalHeap & lh) const override
+    {
+      return SolveDuality (x, lh);
+    }
+  };
+
   /*class DiffOpCurlVectorL2Covariant : public DiffOp<DiffOpCurlVectorL2Covariant>
   {
   public:
@@ -5155,6 +5364,8 @@ One can evaluate the vector-valued function, and one can take the gradient.
       piola = flags.GetDefineFlag ("piola") || flags.GetDefineFlag ("piola2");
       // covariant2 is the old name of covariant
       covariant = flags.GetDefineFlag ("covariant") || flags.GetDefineFlag ("covariant2");
+      if ((piola || covariant) && ma->GetDimension() == 1)
+        throw Exception ("VectorL2: piola and covariant need a 2D or 3D mesh");
 
       if (piola)
         {
@@ -5190,6 +5401,12 @@ One can evaluate the vector-valued function, and one can take the gradient.
       else
         switch (ma->GetDimension())
           {
+          case 1:
+            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorH1<1>>>();
+            flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradVectorH1<1>>>();
+            additional_evaluators.Set ("div", make_shared<T_DifferentialOperator<DiffOpDivVectorH1<1>>> ());
+            additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradVectorH1<1>>> ());
+            break;
           case 2:
             evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorH1<2>>>();
             flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradVectorH1<2>>>();
@@ -5206,7 +5423,20 @@ One can evaluate the vector-valued function, and one can take the gradient.
             break;
           }
 
-      additional_evaluators.Set("dual", evaluator[VOL]);
+      if (piola || covariant)
+        switch (ma->GetDimension())
+          {
+          case 2:
+            if (piola) additional_evaluators.Set("dual", make_shared<T_DifferentialOperator<DiffOpVectorL2MappedDual<2,true>>>());
+            else additional_evaluators.Set("dual", make_shared<T_DifferentialOperator<DiffOpVectorL2MappedDual<2,false>>>());
+            break;
+          case 3:
+            if (piola) additional_evaluators.Set("dual", make_shared<T_DifferentialOperator<DiffOpVectorL2MappedDual<3,true>>>());
+            else additional_evaluators.Set("dual", make_shared<T_DifferentialOperator<DiffOpVectorL2MappedDual<3,false>>>());
+            break;
+          }
+      else
+        additional_evaluators.Set("dual", evaluator[VOL]);
 
       if (flags.GetDefineFlag("hoprolongation"))
         {
@@ -5219,7 +5449,14 @@ One can evaluate the vector-valued function, and one can take the gradient.
 
   FiniteElement & VectorL2FESpace ::GetFE (ElementId ei, Allocator & alloc) const
   {
-    return *new (alloc) VectorFiniteElement (spaces[0]->GetFE(ei, alloc), spaces.Size());
+    auto & sfe = spaces[0]->GetFE(ei, alloc);
+    if ((piola || covariant) && ei.VB() == VOL && DefinedOn(ei))
+      switch (ma->GetDimension())
+        {
+        case 2: return *new (alloc) VectorL2MappedFE<2> (sfe, piola);
+        case 3: return *new (alloc) VectorL2MappedFE<3> (sfe, piola);
+        }
+    return *new (alloc) VectorFiniteElement (sfe, spaces.Size());
   }
 
   void VectorL2FESpace :: GetDofNrs (ElementId ei, Array<int> & dnums) const
@@ -6332,6 +6569,8 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
     : CompoundFESpace(ama, flags)
   {
     type = "TangentialSurfaceL2";
+    if (ma->GetDimension() == 1)
+      throw Exception("TangentialSurfaceL2 is not defined on 1D meshes (a point has no tangent space)");
     Flags compflags = flags;
     if (flags.GetDefineFlagX("all_dofs_together").IsMaybeTrue())
       compflags.SetFlag("all_dofs_together");
@@ -6346,11 +6585,9 @@ WIRE_BASKET via the flag 'lowest_order_wb=True'.
         switch (ma->GetDimension())
           {
           case 2:
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorL2Piola<2,BND>>>();   // dummy
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdVectorL2Piola<2,BND>>>();
             break;
           case 3:
-            evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorL2Piola<3,BND>>>();   // dummy
             evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdVectorL2Piola<3,BND>>>();
             break;
           }

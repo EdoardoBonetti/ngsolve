@@ -53,16 +53,13 @@ namespace ngcomp
     if (trial_cf != nullptr)
       { trial_a = trial_cf; }
     else if ( diffop != nullptr ) {
-      trial_a = make_shared<ProxyFunction>(space_a, false, false, diffop,
-					   nullptr, nullptr, nullptr, nullptr, nullptr);
+      trial_a = make_shared<ProxyFunction>(space_a, false, false, diffop);
     }
     else { // Probably most of the time
-      trial_a = make_shared<ProxyFunction>(space_a, false, false, space_a->GetEvaluator(vb),
-					   nullptr, nullptr, nullptr, nullptr, nullptr);
+      trial_a = make_shared<ProxyFunction>(space_a, false, false, space_a->GetEvaluator(vb));
     }
 
-    auto trial_b = make_shared<ProxyFunction>(space_b, false, false, space_b->GetEvaluator(vb),
-					      nullptr, nullptr, nullptr, nullptr, nullptr);
+    auto trial_b = make_shared<ProxyFunction>(space_b, false, false, space_b->GetEvaluator(vb));
 
     if (!space_b->GetAdditionalEvaluators().Used("dual"))
       throw Exception(string("Dual diffop does not exist for ") + space_b->GetClassName() + string("!"));
@@ -73,8 +70,7 @@ namespace ngcomp
 	{ throw Exception(space_b->GetClassName() + string(" has no dual trace operator for vb = ")
 			  + to_string(avb) + string(" -> ") + to_string(avb + 1) + string("!")); }
     }
-    auto dual_b = make_shared<ProxyFunction>(space_b, true, false, dual_evaluator,
-					     nullptr, nullptr, nullptr, nullptr, nullptr);
+    auto dual_b = make_shared<ProxyFunction>(space_b, true, false, dual_evaluator);
     
     if ( trial_a->Dimension() != trial_b->Dimension() )
       { throw Exception(string("Cannot convert from ") + space_a->GetClassName() + string(" to ") + space_b->GetClassName() +
@@ -101,6 +97,9 @@ namespace ngcomp
       bb_bfis.Append(bb_bfi);
       bb_bfi->SetBonusIntegrationOrder(bonus_intorder_bb);
     }
+    // trial_cf and the operators of both spaces act where the dual shapes of space_b live
+    for (auto & bfi : ab_bfis)
+      CheckIntegratorContext (*bfi, CFContext::BILINEAR, space_a, space_b, true);
 
     /** Utility **/
 
@@ -317,16 +316,13 @@ namespace ngcomp
     if (trial_cf != nullptr)
       { trial_a = trial_cf; }
     else if ( diffop != nullptr ) {
-      trial_a = make_shared<ProxyFunction>(space_a, false, false, diffop,
-					   nullptr, nullptr, nullptr, nullptr, nullptr);
+      trial_a = make_shared<ProxyFunction>(space_a, false, false, diffop);
     }
     else { // Probably most of the time
-      trial_a = make_shared<ProxyFunction>(space_a, false, false, space_a->GetEvaluator(vb),
-					   nullptr, nullptr, nullptr, nullptr, nullptr);
+      trial_a = make_shared<ProxyFunction>(space_a, false, false, space_a->GetEvaluator(vb));
     }
 
-    auto trial_b = make_shared<ProxyFunction>(space_b, false, false, space_b->GetEvaluator(vb),
-					      nullptr, nullptr, nullptr, nullptr, nullptr);
+    auto trial_b = make_shared<ProxyFunction>(space_b, false, false, space_b->GetEvaluator(vb));
 
     if (!space_b->GetAdditionalEvaluators().Used("dual"))
       throw Exception(string("Dual diffop does not exist for ") + space_b->GetClassName() + string("!"));
@@ -337,8 +333,7 @@ namespace ngcomp
 	{ throw Exception(space_b->GetClassName() + string(" has no dual trace operator for vb = ")
 			  + to_string(avb) + string(" -> ") + to_string(avb + 1) + string("!")); }
     }
-    auto dual_b = make_shared<ProxyFunction>(space_b, true, false, dual_evaluator,
-					     nullptr, nullptr, nullptr, nullptr, nullptr);
+    auto dual_b = make_shared<ProxyFunction>(space_b, true, false, dual_evaluator);
     
     if ( trial_a->Dimension() != trial_b->Dimension() )
       { throw Exception(string("Cannot convert from ") + space_a->GetClassName() + string(" to ") + space_b->GetClassName() +
@@ -365,6 +360,9 @@ namespace ngcomp
       bb_bfis.Append(bb_bfi);
       bb_bfi->SetBonusIntegrationOrder(bonus_intorder_bb);
     }
+    // trial_cf and the operators of both spaces act where the dual shapes of space_b live
+    for (auto & bfi : ab_bfis)
+      CheckIntegratorContext (*bfi, CFContext::BILINEAR, space_a, space_b, true);
  
     /** Create Matrix Graph **/
     int dima = space_a->GetDimension(), dimb = space_b->GetDimension();
@@ -517,6 +515,11 @@ namespace ngcomp
   {
     if ( space_a->IsComplex() != space_b->IsComplex() ) // b complex and a real could work in principle (?)
       { throw Exception("Cannot convert between complex and non-complex space!"); }
+    if ( space_a->GetMeshAccess() != space_b->GetMeshAccess() )
+      { throw Exception("ConvertOperator: the spaces must be defined on the same mesh"); }
+    if ( range_dofs && range_dofs->Size() < space_b->GetNDof() )
+      throw Exception("ConvertOperator: range_dofs has size " + ToString(range_dofs->Size()) +
+                      ", the range space has " + ToString(space_b->GetNDof()) + " dofs");
 
     shared_ptr<BaseMatrix> op;
 

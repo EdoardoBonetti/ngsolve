@@ -20,11 +20,56 @@
 #include <parallelngs.hpp>
 #include "compressedfespace.hpp"
 #include "periodic.hpp"
+#include "gridfunction.hpp"
+#include "tpfes.hpp"
 
 
 namespace ngcomp
 {
   using namespace ngmg;
+
+  // regions in flags index the region arrays of the space's own mesh
+  static const Region & OwnRegion (const Region & reg, const MeshAccess & ma, const string & what)
+  {
+    if (reg.Mesh().get() != &ma)
+      throw Exception (what + ": the region belongs to another mesh");
+    return reg;
+  }
+
+  static const Region & OwnRegion (const Region & reg, const MeshAccess & ma, VorB vb, const string & what)
+  {
+    OwnRegion (reg, ma, what);
+    if (reg.VB() != vb)
+      throw Exception (what + ": needs a " + ToString(vb) + " region, got a " + ToString(reg.VB()) + " region");
+    return reg;
+  }
+
+  static const MixedRegion & OwnRegion (const MixedRegion & reg, const MeshAccess & ma, const string & what)
+  {
+    if (reg.Mesh().get() != &ma)
+      throw Exception (what + ": the region belongs to another mesh");
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      if (reg.Mask(vb).Size() != ma.GetNRegions(vb))
+        throw Exception (what + ": " + ToString(vb) + " mask does not fit the mesh, mesh changed after creating the region?");
+    return reg;
+  }
+
+  // a MixedRegion flag, or a region descriptor flag resolved on the mesh of the space
+  static optional<MixedRegion> MixedRegionFlag (const Flags & flags, const string & name,
+                                                const shared_ptr<MeshAccess> & ma)
+  {
+    if (!flags.AnyFlagDefined(name)) return nullopt;
+    const std::any & val = flags.GetAnyFlag(name);
+    if (auto reg = std::any_cast<MixedRegion>(&val))
+      return OwnRegion(*reg, *ma, name);
+    if (auto reg = std::any_cast<Region>(&val))
+      return OwnRegion(MixedRegion(*reg), *ma, name);
+    if (auto rd = std::any_cast<MixedRegionDescriptor>(&val))
+      return MixedRegion(ma, *rd);
+    if (auto rd = std::any_cast<RegionDescriptor>(&val))
+      return MixedRegion(ma, MixedRegionDescriptor(*rd));
+    return nullopt;
+  }
 
   FESpace :: FESpace (shared_ptr<MeshAccess> ama, const Flags & flags, bool checkflags)
     : NGS_Object (ama, flags, "FESpace")
@@ -48,6 +93,9 @@ namespace ngcomp
     DefineDefineFlag("dgjumps");
     DefineDefineFlag("autoupdate");
 
+    if (flags.GetNumFlag ("order", 1) < 0)
+      throw Exception ("FESpace: order must be non-negative, got " + ToString(flags.GetNumFlag ("order", 1)));
+    CheckOrder (flags.GetNumFlag ("order", 1));
     order = int (flags.GetNumFlag ("order", 1));
 
     if (flags.NumFlagDefined("order_policy"))
@@ -70,6 +118,8 @@ namespace ngcomp
       }
     */
     
+    if (!(flags.GetNumFlag ("dim", 1) >= 1 && flags.GetNumFlag ("dim", 1) <= max_dim))
+      throw Exception ("dim must be between 1 and " + ToString(max_dim) + ", got " + ToString(flags.GetNumFlag ("dim", 1)));
     dimension = int (flags.GetNumFlag ("dim", 1));
 
     if (flags.GetDefineFlag ("vec"))
@@ -105,13 +155,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	  directsolverclustered[static_cast<int>(clusters[i])-1] = true; // 1-based!!
       }
     
-    dirichlet_constraints[BND].SetSize (ma->GetNBoundaries());
-    dirichlet_constraints[BND].Clear();
-
-    if(flags.AnyFlagDefined("dirichlet"))
-      {
-        dirichlet_constraints[BND] = std::any_cast<const Region&>(flags.GetAnyFlag("dirichlet")).Mask();
-      }
+    dirichlet_region.Mask(BND).SetSize (ma->GetNBoundaries());
+    dirichlet_region.Mask(BND).Clear();
 
     if(flags.NumListFlagDefined("dirichlet"))
       {
@@ -119,7 +164,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
           {
 	    int bnd = int(dbi-1);
 	    if (bnd >= 0 && bnd < dirichlet_boundaries.Size())
-	      dirichlet_constraints[BND].SetBit (bnd);
+	      dirichlet_region.Mask(BND).SetBit (bnd);
 	    // else
             //   cerr << "Illegal Dirichlet boundary index " << bnd+1 << endl;
           }
@@ -130,44 +175,56 @@ lot of new non-zero entries in the matrix!\n" << endl;
     if (flags.StringFlagDefined("dirichlet"))
       {
         Region dir(ma, BND, flags.GetStringFlag("dirichlet"));
-        dirichlet_constraints[BND] |= dir.Mask(); // that's what it was before, can we just assign ? 
+        dirichlet_region.Mask(BND) |= dir.Mask(); // that's what it was before, can we just assign ? 
       }
 
-    dirichlet_constraints[BBND].SetSize (ma->GetNRegions(BBND));
-    dirichlet_constraints[BBND].Clear();
+    dirichlet_region.Mask(BBND).SetSize (ma->GetNRegions(BBND));
+    dirichlet_region.Mask(BBND).Clear();
 
     if(flags.AnyFlagDefined("dirichlet_bbnd"))
       {
-        dirichlet_constraints[BBND] = std::any_cast<const Region&>(flags.GetAnyFlag("dirichlet_bbnd")).Mask();
+        dirichlet_region.Mask(BBND) = OwnRegion(std::any_cast<const Region&>(flags.GetAnyFlag("dirichlet_bbnd")), *ma, BBND, "dirichlet_bbnd").Mask();
       }
 
     if (flags.StringFlagDefined("dirichlet_bbnd"))
       {
         Region dir(ma, BBND, flags.GetStringFlag("dirichlet_bbnd"));
-        dirichlet_constraints[BBND] |= dir.Mask(); // that's what it was before, can we just assign ? 
+        dirichlet_region.Mask(BBND) |= dir.Mask(); // that's what it was before, can we just assign ? 
       }
 
-    dirichlet_constraints[BBBND].SetSize (ma->GetNRegions(BBBND));
-    dirichlet_constraints[BBBND].Clear();
+    dirichlet_region.Mask(BBBND).SetSize (ma->GetNRegions(BBBND));
+    dirichlet_region.Mask(BBBND).Clear();
 
     if(flags.AnyFlagDefined("dirichlet_bbbnd"))
       {
-        dirichlet_constraints[BBBND] = std::any_cast<const Region&>(flags.GetAnyFlag("dirichlet_bbbnd")).Mask();
+        dirichlet_region.Mask(BBBND) = OwnRegion(std::any_cast<const Region&>(flags.GetAnyFlag("dirichlet_bbbnd")), *ma, BBBND, "dirichlet_bbbnd").Mask();
       }
 
     if (flags.StringFlagDefined("dirichlet_bbbnd"))
       {
         Region dir(ma, BBBND, flags.GetStringFlag("dirichlet_bbbnd"));
-        dirichlet_constraints[BBBND] |= dir.Mask(); // that's what it was before, can we just assign ? 
+        dirichlet_region.Mask(BBBND) |= dir.Mask(); // that's what it was before, can we just assign ? 
       }
+
+    // Region, MixedRegion or region descriptor: ORed with the per-VorB flags above
+    if(auto dir = MixedRegionFlag(flags, "dirichlet", ma))
+      {
+        if (dir->Mask(VOL).NumSet())
+          throw Exception ("dirichlet: VOL regions are not supported, use BND, BBND or BBBND regions");
+        for (auto vb : { BND, BBND, BBBND })
+          dirichlet_region.Mask(vb).Or (dir->Mask(vb));
+      }
+    else if(flags.AnyFlagDefined("dirichlet"))
+      throw Exception ("dirichlet with wrong argument type");
     
+    Array<bool> defon_given[4];
     if (flags.NumListFlagDefined("definedon") || 
         flags.NumFlagDefined("definedon") ||
         flags.StringListFlagDefined("definedon") ||
         flags.AnyFlagDefined("definedon"))
       {
-	definedon[VOL].SetSize (ma->GetNDomains());
-	definedon[VOL] = false;
+	defon_given[VOL].SetSize (ma->GetNDomains());
+	defon_given[VOL] = false;
 	Array<double> defon;
 	if (flags.NumListFlagDefined("definedon")) 
 	  defon = flags.GetNumListFlag("definedon");
@@ -179,11 +236,11 @@ lot of new non-zero entries in the matrix!\n" << endl;
         /*
 	for(int i = 0; i< defon.Size(); i++)
 	  if (defon[i] <= ma->GetNDomains() && defon[i] > 0)
-	    definedon[int(defon[i])-1] = true;
+	    defon_given[int(defon[i])-1] = true;
         */
         for (int di : defon)
           if (di > 0 && di <= ma->GetNDomains())
-            definedon[VOL][di-1] = true;
+            defon_given[VOL][di-1] = true;
           
 	if(flags.StringListFlagDefined("definedon"))
 	  {
@@ -195,7 +252,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
 		for(int j = 0; j < dmaterials.Size(); j++)
 		  if(StringFitsPattern(ma->GetMaterial(VOL,i),dmaterials[j]))
 		    {
-		      definedon[VOL][i] = true;
+		      defon_given[VOL][i] = true;
 		      break;
 		    }
 	      }
@@ -203,8 +260,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
 	// default:
 	// fespace only defined on boundaries matching definedon-domains
-	definedon[BND].SetSize (ma->GetNBoundaries());
-	definedon[BND] = false;
+	defon_given[BND].SetSize (ma->GetNBoundaries());
+	defon_given[BND] = false;
 
         if(flags.AnyFlagDefined("definedon"))
           {
@@ -214,23 +271,35 @@ lot of new non-zero entries in the matrix!\n" << endl;
                 auto map = std::any_cast<std::map<VorB, Region>>(anydefon);
                 for(const auto& [vb, reg] : map)
                   {
+                    OwnRegion (reg, *ma, vb, "definedon");
                     if(vb == BBND || vb == BBBND)
-                      definedon[vb].SetSize(ma->GetNRegions(vb));
-                    for(auto i : Range(definedon[vb]))
-                      definedon[vb][i] = reg.Mask().Test(i);
+                      defon_given[vb].SetSize(ma->GetNRegions(vb));
+                    for(auto i : Range(defon_given[vb]))
+                      defon_given[vb][i] = reg.Mask().Test(i);
                   }
                 // if vol is not in map then definedon vol = empty
                 if(map.find(VOL) == map.end())
-                  definedon[VOL] = false;
+                  defon_given[VOL] = false;
               }
             else if(anydefon.type() == typeid(Region))
               {
-                auto reg = std::any_cast<Region>(anydefon);
-                definedon[reg.VB()].SetSize(reg.Mask().Size());
-                for(auto i : Range(definedon[reg.VB()]))
-                  definedon[reg.VB()][i] = reg.Mask().Test(i);
+                auto reg = OwnRegion(std::any_cast<Region>(anydefon), *ma, "definedon");
+                defon_given[reg.VB()].SetSize(reg.Mask().Size());
+                for(auto i : Range(defon_given[reg.VB()]))
+                  defon_given[reg.VB()][i] = reg.Mask().Test(i);
                 for(auto vb = VOL; vb < reg.VB(); vb++)
-                  definedon[vb] = false;
+                  defon_given[vb] = false;
+              }
+            else if(auto reg = MixedRegionFlag(flags, "definedon", ma))
+              {
+                // like the {VOL: ..., BND: ...} dict; empty BBND/BBBND parts do not restrict
+                for (auto vb : { VOL, BND, BBND, BBBND })
+                  {
+                    if (vb >= BBND && !reg->Mask(vb).NumSet()) continue;
+                    defon_given[vb].SetSize(ma->GetNRegions(vb));
+                    for (auto i : Range(defon_given[vb]))
+                      defon_given[vb][i] = reg->Mask(vb).Test(i);
+                  }
               }
             else
               throw Exception("definedon with wrong argument type!");
@@ -244,13 +313,33 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	    ma->GetSElNeighbouringDomains(sel, dom1, dom2);
 	    dom1--; dom2--;
 	    if ( dom1 >= 0 )
-	      if ( definedon[VOL][dom1] )
-		definedon[BND][index] = true;
+	      if ( defon_given[VOL][dom1] )
+		defon_given[BND][index] = true;
 
 	    if ( dom2 >= 0 )
-	      if ( definedon[VOL][dom2] )
-		definedon[BND][index] = true;
+	      if ( defon_given[VOL][dom2] )
+		defon_given[BND][index] = true;
 	  }
+
+        // closed: defined on the sub-entities of the given regions
+        MixedRegion given(ma);
+        for (auto vb : { VOL, BND, BBND, BBBND })
+          for (auto i : Range(min(defon_given[vb].Size(), given.Mask(vb).Size())))
+            if (defon_given[vb][i])
+              given.Mask(vb).SetBit(i);
+        MixedRegion closed = given.Closure();
+        for (auto vb : { BND, BBND, BBBND })
+          {
+            Array<int> on(closed.Mask(vb).Size());
+            for (auto i : Range(on))
+              on[i] = closed.Mask(vb).Test(i);
+            // region incidence is known per rank only
+            if (on.Size())
+              ma->GetCommunicator().AllReduce (on, NG_MPI_MAX);
+            defon_given[vb].SetSize(on.Size());
+            for (auto i : Range(on))
+              defon_given[vb][i] = on[i];
+          }
       }
 
     if(flags.AnyFlagDefined("definedonbound"))
@@ -259,10 +348,10 @@ lot of new non-zero entries in the matrix!\n" << endl;
     // additional boundaries
     if(flags.NumListFlagDefined("definedonbound")|| flags.NumFlagDefined("definedonbound") )
       {
-	if ( definedon[BND].Size() == 0 )
+	if ( defon_given[BND].Size() == 0 )
 	  {
-	    definedon[BND].SetSize (ma->GetNBoundaries());
-	    definedon[BND] = false;
+	    defon_given[BND].SetSize (ma->GetNBoundaries());
+	    defon_given[BND] = false;
 	  }
 	Array<double> defon;
 	if ( flags.NumListFlagDefined("definedonbound") )
@@ -275,16 +364,16 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
 	for(int i=0; i< defon.Size(); i++) 
 	  if(defon[i] <= ma->GetNBoundaries() && defon[i] > 0)
-	    definedon[BND][int(defon[i])-1] = true;
+	    defon_given[BND][int(defon[i])-1] = true;
       }
     
 
     else if(flags.StringListFlagDefined("definedonbound") || flags.StringFlagDefined("definedonbound"))
       {
-	if ( definedon[BND].Size() == 0 )
+	if ( defon_given[BND].Size() == 0 )
 	  {
-	    definedon[BND].SetSize (ma->GetNBoundaries());
-	    definedon[BND] = false;
+	    defon_given[BND].SetSize (ma->GetNBoundaries());
+	    defon_given[BND] = false;
 	  }
 
 	Array<string*> defon;
@@ -298,14 +387,14 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	for(int selnum = 0; selnum < ma->GetNSE(); selnum++)
 	  {
             ElementId sei(BND, selnum);
-	    if(definedon[BND][ma->GetElIndex(sei)] == false)
+	    if(defon_given[BND][ma->GetElIndex(sei)] == false)
 	      {
 		for(int i=0; i<defon.Size(); i++)
 		  {
 		    // if(StringFitsPattern(ma->GetSElBCName(selnum),*(defon[i])))
                     if(StringFitsPattern(ma->GetMaterial(ElementId(BND, selnum)),*(defon[i])))	
 		      {		
-		 	definedon[BND][ma->GetElIndex(sei)] = true;
+		 	defon_given[BND][ma->GetElIndex(sei)] = true;
 			continue;
 		      }
 		  }
@@ -314,7 +403,16 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	for(int i=0; i<defon.Size(); i++)
 	  delete defon[i];
       }
-    
+
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      if (defon_given[vb].Size())
+        {
+          auto & mask = definedon_region.Mask(vb);
+          mask.Clear();
+          for (auto i : Range(min(mask.Size(), defon_given[vb].Size())))
+            if (defon_given[vb][i]) mask.SetBit(i);
+        }
+
     level_updated = -1;
 
     for(auto vb : {VOL,BND,BBND})
@@ -342,7 +440,10 @@ lot of new non-zero entries in the matrix!\n" << endl;
         string flagname = string(ElementTopology::GetElementName(et)) + "order";
         std::transform(flagname.begin(), flagname.end(), flagname.begin(), ::tolower);
         if (flags.NumFlagDefined(flagname))
-          SetOrder (et, int(flags.GetNumFlag(flagname, 0)));
+          {
+            CheckOrder (flags.GetNumFlag(flagname, 0));
+            SetOrder (et, int(flags.GetNumFlag(flagname, 0)));
+          }
       }
 
 
@@ -363,10 +464,13 @@ lot of new non-zero entries in the matrix!\n" << endl;
       "  order of finite element space";
     docu.Arg("complex") = "bool = False\n"
       "  Set if FESpace should be complex";
-    docu.Arg("dirichlet") = "regexpr\n"
+    docu.Arg("dirichlet") = "regexpr or Region\n"
       "  Regular expression string defining the dirichlet boundary.\n"
       "  More than one boundary can be combined by the | operator,\n"
-      "  i.e.: dirichlet = 'top|right'";
+      "  i.e.: dirichlet = 'top|right'\n"
+      "  A region of BND, BBND or BBBND, also of several codimensions:\n"
+      "  dirichlet = mesh.Boundaries('top') | mesh.BBoundaries('edge'),\n"
+      "  or without mesh: dirichlet = BND('top') | BBND('edge')";
     docu.Arg("dirichlet_bbnd") = "regexpr\n"
       "  Regular expression string defining the dirichlet bboundary,\n"
       "  i.e. points in 2D and edges in 3D.\n"
@@ -380,7 +484,9 @@ lot of new non-zero entries in the matrix!\n" << endl;
     docu.Arg("definedon") = "Region or regexpr\n"
       "  FESpace is only defined on specific Region, created with mesh.Materials('regexpr')\n"
       "  or mesh.Boundaries('regexpr'). If given a regexpr, the region is assumed to be\n"
-      "  mesh.Materials('regexpr').";
+      "  mesh.Materials('regexpr'). Regions of several codimensions can be combined:\n"
+      "  definedon = mesh.Materials('a') | mesh.Boundaries('b'). The space is also\n"
+      "  defined on all sub-entities (faces, edges, vertices) of the given regions.";
     docu.Arg("definedonbound") = "list of int or list of str\n"
       "  Additional boundaries the FESpace is defined on, besides the boundaries\n"
       "  adjacent to the definedon domains. Given as 1-based boundary numbers or\n"
@@ -429,6 +535,10 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
   void FESpace :: SetHarmonicProlongation (shared_ptr<BilinearForm> bfa, string inverse)
   {
+    if (!bfa)
+      throw Exception ("SetHarmonicProlongation: bilinear form is None");
+    if (bfa->GetFESpace().get() != this)
+      throw Exception ("SetHarmonicProlongation: the bilinear form must be defined on this space");
     prol = make_shared<HarmonicProlongation> (prol, bfa, inverse);
     if (prol) prol->Update(*this);
   }
@@ -449,6 +559,15 @@ lot of new non-zero entries in the matrix!\n" << endl;
     
     ma->UpdateBuffers();  // is free if netgen-mesh did not change
     int dim = ma->GetDimension();
+
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      if (auto & mask = definedon_region.Mask(vb); mask.Size() != ma->GetNRegions(vb))
+        {
+          if (!DefinedOnAll(vb))
+            throw Exception("FESpace: number of regions of the mesh changed, definedon is not valid anymore");
+          mask.SetSize(ma->GetNRegions(vb));
+          mask.Set();
+        }
     
     dirichlet_vertex.SetSize (ma->GetNV());
     dirichlet_edge.SetSize (ma->GetNEdges());
@@ -475,10 +594,10 @@ lot of new non-zero entries in the matrix!\n" << endl;
     */
     for (auto vb : { BND, BBND, BBBND })
       {
-        auto & dc = dirichlet_constraints[int(vb)];
+        auto & dc = dirichlet_region.Mask(vb);
         if (dc.Size())
           for (Ngs_Element ngel : ma->Elements(vb)) 
-            if (dc[ngel.GetIndex()])
+            if (DefinedAt(dc, ngel.GetIndex()))
               {
                 dirichlet_vertex[ngel.Vertices()] = true;
                 // if (dim >= 2)
@@ -850,9 +969,9 @@ lot of new non-zero entries in the matrix!\n" << endl;
     */
 
     for (auto vb : { BND, BBND, BBBND })
-      if (auto & dc = dirichlet_constraints[int(vb)]; dc.Size())
+      if (auto & dc = dirichlet_region.Mask(vb); dc.Size())
         for (FESpace::Element el : Elements(vb))
-          if (dc[el.GetIndex()])
+          if (DefinedAt(dc, el.GetIndex()))
             for (int d : el.GetDofs())
               if (IsRegularDof(d)) dirichlet_dofs.SetBit (d);
     
@@ -1111,6 +1230,12 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
 
 
+  void FESpace :: CheckOrder (double order)
+  {
+    if (!(order <= max_order))
+      throw Exception ("FESpace: order " + ToString(order) + " exceeds the maximal order " + ToString(max_order));
+  }
+
   void FESpace :: SetOrder (ELEMENT_TYPE et, TORDER order)
   {
     if (order_policy == CONSTANT_ORDER || order_policy == OLDSTYLE_ORDER)
@@ -1325,7 +1450,20 @@ lot of new non-zero entries in the matrix!\n" << endl;
     switch (ni.GetType())
       {
       case NT_VERTEX: GetVertexDofNrs(ni.GetNr(), dnums); break;
-      case NT_EDGE:   GetEdgeDofNrs(ni.GetNr(), dnums); break;
+      case NT_EDGE:
+        GetEdgeDofNrs(ni.GetNr(), dnums);
+        if (ma->GetDimension() == 1)
+          {
+            // the edge is an element: add its inner dofs
+            Array<int> elnums, inner;
+            ma->GetEdgeElements(ni.GetNr(), elnums);
+            for (auto el : elnums)
+              {
+                GetInnerDofNrs(el, inner);
+                dnums += inner;
+              }
+          }
+        break;
       case NT_FACE:   
         if (ma->GetDimension() == 3)
           GetFaceDofNrs(ni.GetNr(), dnums); 
@@ -1378,6 +1516,436 @@ lot of new non-zero entries in the matrix!\n" << endl;
   {
     return prol;
   }
+
+  bool FESpace :: OwnsOperator (const DifferentialOperator * op) const
+  {
+    if (!op) return true;
+    for (VorB vb : { VOL, BND, BBND, BBBND })
+      if (GetEvaluator(vb).get() == op || GetFluxEvaluator(vb).get() == op)
+        return true;
+    auto additional = GetAdditionalEvaluators();
+    for (size_t i = 0; i < additional.Size(); i++)
+      if (additional[i].get() == op)
+        return true;
+    return false;
+  }
+
+  // spaces handing out the same elements: wrappers and low-order spaces
+  static Array<const FESpace*> ElementSpaces (const FESpace & fes)
+  {
+    Array<const FESpace*> list { &fes };
+    for (size_t i = 0; i < list.Size(); i++)
+      {
+        auto add = [&] (const FESpace * s) { if (s && !list.Contains(s)) list.Append(s); };
+        add (list[i]->ElementSpace());
+        add (list[i]->LowOrderFESpacePtr().get());
+      }
+    return list;
+  }
+
+  // one element per element type of vb
+  Array<ElementId> RepresentativeElements (const MeshAccess & ma, VorB vb)
+  {
+    Array<ElementId> reps;
+    Array<ELEMENT_TYPE> types;
+    if (ma.GetNE(vb) == 0) return reps;
+    auto & classes = ma.GetElementsOfClass(vb);
+    for (size_t i = 0; i < classes.Size(); i++)
+      if (classes[i].Size())
+        {
+          ElementId ei(vb, classes[i][0]);
+          auto et = ma.GetElType(ei);
+          if (!types.Contains(et))
+            {
+              types.Append(et);
+              reps.Append(ei);
+            }
+        }
+    return reps;
+  }
+
+  void CheckOperatorSpace (const DifferentialOperator & op, const FESpace * opspace,
+                           const FESpace & space, VorB elvb, bool strict)
+  {
+    // level 1
+    if (opspace)
+      {
+        auto a = ElementSpaces(*opspace);
+        for (auto s : ElementSpaces(space))
+          if (a.Contains(s)) return;
+      }
+    else if (space.OwnsOperator(&op))
+      return;
+
+    auto describe = [&] ()
+    {
+      return "operator '" + op.Name() + "'" + (opspace ? string(" of ") + opspace->GetClassName() : string("")) +
+        " applied to elements of " + space.GetClassName();
+    };
+    
+    // level 3
+    if (!op.DeclaresElementType())
+      {
+        if (!strict) return;
+        throw Exception (describe() + ": the operator does not declare its element type, use trial/test-functions of the form's space");
+      }
+
+    // level 2: the operator acting on elements of elvb
+    shared_ptr<DifferentialOperator> hold;
+    const DifferentialOperator * eop = &op;
+    for (int i = 0; i < 4 && eop && eop->VB() != elvb; i++)
+      {
+        hold = eop->GetTrace();
+        eop = hold.get();
+      }
+    if (!eop || eop->VB() != elvb)
+      eop = &op;
+
+    // the operator must fit the geometry: space dimension and dimension of the evaluated elements
+    auto & ma = *space.GetMeshAccess();
+    int dimspace = eop->DimSpace(), dimel = eop->DimElement();
+    if (dimspace < 0 || dimel < 0)
+      throw Exception (describe() + ": the operator does not declare its dimensions, use trial/test-functions of the form's space");
+    if (dimspace > 0)   // 0: geometry free (NumberSpace)
+      {
+        int eldim = ma.GetDimension() - int(elvb);
+        if (dimspace != ma.GetDimension())
+          throw Exception (describe() + ": the operator acts in " + ToString(dimspace) + "D space, the mesh of " +
+                           space.GetClassName() + " has dimension " + ToString(ma.GetDimension()));
+        if (dimel != eldim && !eop->SupportsVB(elvb))
+          throw Exception (describe() + ": the operator acts on elements of dimension " + ToString(dimel) +
+                           ", evaluated on elements of dimension " + ToString(eldim));
+      }
+
+    LocalHeap lh(1000*1000, "CheckOperatorSpace");
+    for (ElementId ei : RepresentativeElements (ma, elvb))
+      {
+        HeapReset hr(lh);
+        const FiniteElement & fel = space.GetFE (ei, lh);
+        try
+          {
+            eop->CheckElement (fel);
+          }
+        catch (const Exception & e)
+          {
+            throw Exception (describe() + " on " + ToString(ma.GetElType(ei)) + " (" + ToString(elvb) + ") elements: " + e.What());
+          }
+      }
+  }
+
+  CFContext MakeCFContext (const MeshAccess & ma, CFContext::Purpose purpose,
+                           VorB vb, VorB element_vb, bool skeleton, bool allow_complex)
+  {
+    // every element transformation evaluates the deformation
+    if (auto def = ma.GetDeformation())
+      if (def->GetLevelUpdated() < ma.GetNLevels())
+        throw Exception ("the deformation of the mesh is not up to date with its mesh (refined without Update)");
+    CFContext ctx;
+    ctx.purpose = purpose;
+    ctx.mesh = &ma;
+    ctx.dim = ma.GetDimension();
+    ctx.vb = vb;
+    ctx.element_vb = element_vb;
+    ctx.skeleton = skeleton;
+    ctx.allow_complex = allow_complex;
+    for (VorB v : { VOL, BND, BBND, BBBND })
+      ctx.nregions[v] = ma.GetNRegions(v);
+    ctx.check_proxy = [] (const ProxyFunction & proxy, const FESpace & space, VorB elvb)
+      {
+        CheckOperatorSpace (*proxy.Evaluator(), proxy.GetFESpace().get(), space, elvb, true);
+      };
+    return ctx;
+  }
+
+  void CheckPointContext (const CoefficientFunction & cf, const MeshAccess * ma,
+                          VorB vb, int dim, VorB element_vb)
+  {
+    int key = int(vb) | (dim << 2) | (int(element_vb) << 6);
+    // a refined mesh is a new context
+    size_t stamp = ma ? ma->GetTimeStamp() : 0;
+    if (cf.gate_key == key && cf.gate_mesh == ma && cf.gate_stamp == stamp) return;
+    CFContext ctx;
+    if (ma)
+      ctx = MakeCFContext (*ma, CFContext::EVALUATE, vb, element_vb);
+    ctx.purpose = CFContext::EVALUATE;
+    ctx.vb = vb;
+    ctx.element_vb = element_vb;
+    ctx.dim = dim;
+    ngfem::CheckContext (cf, ctx);
+    cf.gate_mesh = ma;
+    cf.gate_key = key;
+    cf.gate_stamp = stamp;
+  }
+
+  void CheckPointContext (const CoefficientFunction & cf, const BaseMappedIntegrationPoint & mip)
+  {
+    auto & trafo = mip.GetTransformation();
+    VorB eb = VOL;
+    if (mip.IP().FacetNr() != -1)
+      eb = mip.IP().VB() == VOL ? BND : mip.IP().VB();
+    CheckPointContext (cf, static_cast<const MeshAccess*> (trafo.GetMesh()), trafo.VB(),
+                       mip.DimSpace(), eb);
+  }
+
+  // sub-entities the element loops integrate over, boundary facets for ds(skeleton=True)
+  static void CheckIntegrationDomain (const MeshAccess & ma, VorB vb, VorB element_vb, bool skeleton)
+  {
+    int eldim = ma.GetDimension() - int(skeleton ? VOL : vb);
+    if (element_vb != VOL && int(element_vb) > eldim)
+      throw Exception ("element_vb = " + ToString(element_vb) + " on elements of dimension " + ToString(eldim) +
+                       ": the elements have no such sub-entities");
+    if (skeleton && vb == BND && ma.GetNE(BND))
+      {
+        // the loop over boundary elements continues on the volume element of the facet
+        if (ma.GetNE(VOL) == 0)
+          throw Exception ("ds(skeleton=True) integrates over boundary facets of volume elements, the mesh has no volume elements");
+        Array<int> elnums;
+        for (size_t i = 0; i < ma.GetNE(BND); i++)
+          {
+            ma.GetFacetElements (ma.GetElFacets(ElementId(BND, i))[0], elnums);
+            if (elnums.Size() == 0)
+              throw Exception ("ds(skeleton=True): boundary element " + ToString(i) + " is not the facet of a volume element");
+          }
+      }
+  }
+  
+  void CheckIntegratorContext (const Integrator & igt, CFContext::Purpose purpose,
+                               shared_ptr<FESpace> trialspace, shared_ptr<FESpace> testspace,
+                               bool allow_complex)
+  {
+    if (auto cbfi = dynamic_cast<const CompoundBilinearFormIntegrator*> (&igt))
+      {
+        auto ctrial = dynamic_pointer_cast<CompoundFESpace> (trialspace);
+        auto ctest = dynamic_pointer_cast<CompoundFESpace> (testspace);
+        int comp = cbfi->GetComponent();
+        if (!ctrial || !ctest || comp < 0 || comp >= ctrial->GetNSpaces() || comp >= ctest->GetNSpaces())
+          throw Exception ("component integrator " + ToString(comp) + " needs a compound space with that component");
+        CheckIntegratorContext (*cbfi->GetBFI(), purpose, (*ctrial)[comp], (*ctest)[comp], allow_complex);
+        return;
+      }
+    if (auto clfi = dynamic_cast<const CompoundLinearFormIntegrator*> (&igt))
+      {
+        auto ctest = dynamic_pointer_cast<CompoundFESpace> (testspace);
+        int comp = clfi->GetComponent();
+        if (!ctest || comp < 0 || comp >= ctest->GetNSpaces())
+          throw Exception ("component integrator " + ToString(comp) + " needs a compound space with that component");
+        CheckIntegratorContext (*clfi->GetLFI(), purpose, nullptr, (*ctest)[comp], allow_complex);
+        return;
+      }
+
+    // tensor-product spaces have their own geometry
+    if (dynamic_pointer_cast<TPHighOrderFESpace> (trialspace) ||
+        dynamic_pointer_cast<TPHighOrderFESpace> (testspace))
+      return;
+    
+    auto space = trialspace ? trialspace : testspace;
+    if (!space) return;
+    auto & ma = *space->GetMeshAccess();
+
+    // loops test definedonelements by element number, facet loops by facet number
+    // (boundary skeleton terms: boundary element in assembly, facet in apply)
+    if (auto doe = igt.GetDefinedOnElements())
+      {
+        size_t needed = ma.GetNE(igt.VB());
+        string what = ToString(igt.VB()) + " elements";
+        if (igt.SkeletonForm())
+          {
+            if (igt.GetDGFormulation().element_boundary)
+              { needed = ma.GetNE(VOL); what = "VOL elements"; }
+            else if (igt.VB() == VOL)
+              { needed = ma.GetNFacets(); what = "facets"; }
+            else
+              { needed = max(ma.GetNE(BND), ma.GetNFacets()); what = "BND elements/facets"; }
+          }
+        if (doe->Size() < needed)
+          throw Exception ("definedonelements has size " + ToString(doe->Size()) + ", mesh has " +
+                           ToString(needed) + " " + what);
+      }
+    
+    if (igt.GetDeformation())
+      CheckDeformation (*igt.GetDeformation(), ma);
+
+    // coefficients of classic integrators are evaluated on the elements of igt.VB()
+    if (igt.context_coefficients.Size())
+      {
+        CFContext cctx = MakeCFContext (ma, CFContext::EVALUATE, igt.VB(), VOL, false, allow_complex);
+        for (auto & c : igt.context_coefficients)
+          if (c) CheckContext (*c, cctx);
+      }
+    
+    shared_ptr<CoefficientFunction> cf;
+    VorB element_vb = VOL;
+    bool skeleton = false;
+    if (auto s = dynamic_cast<const SymbolicBilinearFormIntegrator*> (&igt))
+      {
+        cf = s->GetIntegrandCF();
+        element_vb = s->ElementVB();
+      }
+    else if (auto s = dynamic_cast<const SymbolicFacetBilinearFormIntegrator*> (&igt))
+      {
+        cf = s->GetIntegrandCF();
+        bool eb = s->GetDGFormulation().element_boundary;
+        skeleton = !eb;
+        element_vb = eb ? BND : VOL;
+      }
+    else if (auto s = dynamic_cast<const SymbolicLinearFormIntegrator*> (&igt))
+      {
+        cf = s->GetIntegrandCF();
+        element_vb = s->ElementVB();
+      }
+    else if (auto s = dynamic_cast<const SymbolicFacetLinearFormIntegrator*> (&igt))
+      {
+        cf = s->GetIntegrandCF();
+        skeleton = true;
+      }
+    else if (auto s = dynamic_cast<const SymbolicEnergy*> (&igt))
+      {
+        cf = s->GetIntegrandCF();
+        element_vb = s->ElementVB();
+        purpose = CFContext::ENERGY;
+      }
+    if (!cf)
+      {
+        CheckIntegrationDomain (ma, igt.VB(), VOL, igt.SkeletonForm());
+        // classic integrators: element family, one element per element type
+        if (trialspace && testspace && trialspace != testspace) return;
+        VorB vb = igt.SkeletonForm() ? VOL : igt.VB();
+        if (int(vb) > ma.GetDimension()) return;
+        LocalHeap lh(1000*1000, "CheckIntegratorContext");
+        Array<ELEMENT_TYPE> types;
+        auto & classes = ma.GetElementsOfClass(vb);
+        for (size_t i = 0; i < classes.Size(); i++)
+          for (auto nr : classes[i])
+            {
+              ElementId ei(vb, nr);
+              if (!space->DefinedOn(ei) || !igt.DefinedOn(ma.GetElIndex(ei))) continue;
+              auto et = ma.GetElType(ei);
+              if (!types.Contains(et))
+                {
+                  types.Append (et);
+                  HeapReset hr(lh);
+                  try
+                    {
+                      igt.CheckElement (space->GetFE(ei, lh));
+                    }
+                  catch (const Exception & e)
+                    {
+                      throw Exception ("integrator '" + igt.Name() + "' used with " + space->GetClassName() +
+                                       " on " + ToString(et) + " (" + ToString(vb) + ") elements: " + e.What());
+                    }
+                }
+              break;
+            }
+
+        // classic integrators compute element matrices of size dimension*ndof
+        const Integrator * plain = &igt;
+        shared_ptr<Integrator> hold;
+        if (auto c = dynamic_cast<const ComplexBilinearFormIntegrator*> (plain))
+          plain = (hold = c->GetBFI()).get();
+        if (auto a = dynamic_cast<const BilinearFormIntegratorAnyDim*> (plain))
+          plain = (hold = a->GetBFI(ma.GetDimension())).get();
+        else if (auto a = dynamic_cast<const LinearFormIntegratorAnyDim*> (plain))
+          plain = (hold = a->GetLFI(ma.GetDimension())).get();
+        if (!dynamic_cast<const ComplexLinearFormIntegrator*> (plain) && !dynamic_pointer_cast<CompoundFESpace>(space)
+            && plain->GetDimension() != space->GetDimension())
+          throw Exception ("integrator '" + igt.Name() + "' needs a space of dimension " + ToString(plain->GetDimension()) +
+                           ", " + space->GetClassName() + " has dimension " + ToString(space->GetDimension()));
+        return;
+      }
+
+    CheckIntegrationDomain (ma, igt.VB(), element_vb, skeleton);
+    CFContext ctx = MakeCFContext (ma, purpose, igt.VB(), element_vb, skeleton, allow_complex);
+    ctx.trialspace = trialspace;
+    ctx.testspace = testspace;
+    CheckContext (*cf, ctx);
+  }
+
+  
+  void FESpace :: CheckUpToDate () const
+  {
+    if (level_updated >= 0 && level_updated < ma->GetNLevels())
+      throw Exception (GetClassName() + " is not up to date with its mesh (refined without Update)");
+  }
+  
+  void FESpace :: CheckDofConsistency (VorB vb, bool all_elements) const
+  {
+    CheckUpToDate();
+    size_t stamp = ma->GetTimeStamp();
+    if (!all_elements && dofcheck_meshstamp[vb] == stamp && dofcheck_ndof[vb] == GetNDof()) return;
+    if (!NeedsDofTransformation() && int(vb) <= ma->GetDimension() && ma->GetNE(vb))
+      {
+        LocalHeap lh(1000*1000, "CheckDofConsistency");
+        Array<DofId> dnums;
+        auto & classes = ma->GetElementsOfClass(vb);
+        // one element per element class and region
+        Array<int> seen;
+        for (size_t i = 0; i < classes.Size(); i++)
+          {
+            seen.SetSize0();
+            for (auto nr : classes[i])
+              {
+                // assembly loops skip elements the space is not defined on
+                ElementId ei(vb, nr);
+                if (!DefinedOn(ei)) continue;
+                int index = ma->GetElIndex(ei);
+                if (!all_elements)
+                  {
+                    if (seen.Contains(index)) continue;
+                    seen.Append(index);
+                  }
+                HeapReset hr(lh);
+                const FiniteElement & fel = GetFE (ei, lh);
+                GetDofNrs (ei, dnums);
+                if (fel.GetNDof() != dnums.Size())
+                  throw Exception (string(GetClassName()) + ": inconsistent number of degrees of freedom on " +
+                                   ToString(ma->GetElType(ei)) + " (" + ToString(vb) + ") elements, the element has " +
+                                   ToString(fel.GetNDof()) + ", the space provides " + ToString(dnums.Size()));
+              }
+          }
+      }
+    dofcheck_meshstamp[vb] = stamp;
+    dofcheck_ndof[vb] = GetNDof();
+  }
+  
+  void FESpace :: CheckElementFamilies (LocalHeap & lh) const
+  {
+    auto additional = GetAdditionalEvaluators();
+    for (VorB vb : { VOL, BND, BBND, BBBND })
+      {
+        if (int(vb) > ma->GetDimension()) continue;
+
+        Array<pair<string, shared_ptr<DifferentialOperator>>> ops;
+        if (evaluator[vb]) ops.Append ({ "evaluator", evaluator[vb] });
+        if (flux_evaluator[vb]) ops.Append ({ "flux_evaluator", flux_evaluator[vb] });
+        for (size_t i = 0; i < additional.Size(); i++)
+          if (additional[i] && additional[i]->SupportsVB(vb))
+            {
+              // an operator of higher dimension acts on lower-dimensional elements through its trace
+              auto op = additional[i];
+              while (op && op->VB() != vb)
+                op = op->GetTrace();
+              ops.Append ({ "additional evaluator '" + additional.GetName(i) + "'", op ? op : additional[i] });
+            }
+        if (!ops.Size()) continue;
+
+        for (ElementId ei : ma->Elements(vb))
+          {
+            HeapReset hr(lh);
+            const FiniteElement & fel = GetFE (ei, lh);
+            for (auto & [name, op] : ops)
+              try
+                {
+                  op->CheckElement (fel);
+                }
+              catch (Exception & e)
+                {
+                  throw Exception (string(GetClassName()) + ": " + name + " " + op->Name() + ", element " + ToString(ei.Nr()) +
+                                   ", VorB " + ToString(vb) + ", element type " + ToString(ma->GetElType(ei)) +
+                                   ": " + e.What());
+                }
+          }
+      }
+  }
   
   SymbolTable<shared_ptr<DifferentialOperator>> FESpace :: GetAdditionalEvaluators () const
   {
@@ -1414,11 +1982,9 @@ lot of new non-zero entries in the matrix!\n" << endl;
         evaluator = block_evaluator->BaseDiffOp();
       }
     auto trial = make_shared<ProxyFunction>(nullptr, // dynamic_pointer_cast<FESpace>(const_cast<FESpace*>(this)->shared_from_this()),
-                                            false, IsComplex(), evaluator,
-                                            nullptr, nullptr, nullptr, nullptr, nullptr);
+                                            false, IsComplex(), evaluator);
     auto test  = make_shared<ProxyFunction>(nullptr, // dynamic_pointer_cast<FESpace>(const_cast<FESpace*>(this)->shared_from_this()),
-                                            true, false, evaluator,
-                                            nullptr, nullptr, nullptr, nullptr, nullptr);
+                                            true, false, evaluator);
     shared_ptr<BilinearFormIntegrator> bli =
       make_shared<SymbolicBilinearFormIntegrator> (InnerProduct(trial,test), vb, VOL);
     
@@ -1438,9 +2004,9 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	<< "dgjmps= " << dgjumps << endl
     << "autoupdate= " << autoupdate << endl
 	<< "complex = " << iscomplex << endl;
-    ost << "definedon = " << definedon[VOL] << endl;
-    ost << "definedon boundary = " << definedon[BND] << endl;
-    ost << "definedon codim 2 = " << definedon[BBND] << endl;
+    ost << "definedon = " << definedon_region.Mask(VOL) << endl;
+    ost << "definedon boundary = " << definedon_region.Mask(BND) << endl;
+    ost << "definedon codim 2 = " << definedon_region.Mask(BBND) << endl;
     if (!free_dofs) return;
 
     ost << "ndof = " << GetNDof() << endl;
@@ -1462,7 +2028,30 @@ lot of new non-zero entries in the matrix!\n" << endl;
   void FESpace :: DoArchive (Archive & archive)
   {
     archive & order & dimension & iscomplex & dgjumps & autoupdate & print & level_updated;
-    archive & definedon[VOL] & definedon[BND] & definedon[BBND];
+    Array<bool> defon_ar[3];
+    if (archive.Output())
+      for (int i = 0; i < 3; i++)
+        {
+          auto & mask = definedon_region.Mask(VorB(i));
+          defon_ar[i].SetSize(mask.Size());
+          for (auto j : Range(mask.Size()))
+            defon_ar[i][j] = mask.Test(j);
+        }
+    archive & defon_ar[0] & defon_ar[1] & defon_ar[2];
+    if (archive.Input())
+      for (int i = 0; i < 3; i++)
+        {
+          auto & mask = definedon_region.Mask(VorB(i));
+          if (!defon_ar[i].Size())
+            mask.Set();
+          else
+            {
+              mask.SetSize(defon_ar[i].Size());
+              mask.Clear();
+              for (auto j : Range(defon_ar[i]))
+                if (defon_ar[i][j]) mask.SetBit(j);
+            }
+        }
     archive & dirichlet_boundaries & dirichlet_dofs & free_dofs & external_free_dofs;
     archive & dirichlet_vertex & dirichlet_edge & dirichlet_face;
   }
@@ -1691,7 +2280,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
     if (flags.AnyFlagDefined("additional_dirichlet_constraints"))
       {
-        Region reg = std::any_cast<Region>(flags.GetAnyFlag("additional_dirichlet_constraints"));
+        Region reg = OwnRegion(std::any_cast<Region>(flags.GetAnyFlag("additional_dirichlet_constraints")), *ma, "additional_dirichlet_constraints");
         BitArray dofs = GetDofs(reg);
         dofs.Invert();
         freedofs = make_shared<BitArray>(*freedofs);
@@ -1703,13 +2292,25 @@ lot of new non-zero entries in the matrix!\n" << endl;
         freedofs = make_shared<BitArray>(*freedofs);
         for (auto dbc : dirbcs)
           {
-            Region reg(ma, dbc.vbn.vb, dbc.vbn.name);
+            MixedRegion reg = ResolveRegion(dbc, ma);
             BitArray dofs = GetDofs(reg, dbc.proxy->Evaluator().get());
             dofs.Invert();
             freedofs->And(dofs);
           }
       }
     return freedofs;
+  }
+
+
+  MixedRegion ResolveRegion (const DirichletBoundary & dbc, const shared_ptr<MeshAccess> & ma)
+  {
+    if (auto reg = std::any_cast<MixedRegion>(&dbc.region))
+      {
+        if (reg->Mesh() != ma)
+          throw Exception("Dirichlet condition: the region belongs to another mesh");
+        return *reg;
+      }
+    return MixedRegion(ma, dbc.vbn);
   }
 
 
@@ -1903,11 +2504,14 @@ lot of new non-zero entries in the matrix!\n" << endl;
                 nb = ma->GetNE(VOL);
               }
           }
+        else if (type.anchor > dim)
+          nb = 0;   // no such nodes on this mesh
         else
           {
+            maxnts[ti] = min(type.maxnt, dim);
             auto nt = NODE_TYPE(type.anchor);
             nb = ma->GetNNodes(nt);
-            for (int i = type.anchor; i <= type.maxnt; i++)
+            for (int i = type.anchor; i <= maxnts[ti]; i++)
               neednodes[i] = true;
 
             if (type.periodic)
@@ -2133,10 +2737,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
   
   void FESpace :: SetDefinedOn (VorB vb, const BitArray & defon)
   {
-    definedon[vb].SetSize(defon.Size());
-    
-    for (int i = 0; i < defon.Size(); i++)
-      definedon[vb][i] = defon.Test(i);
+    definedon_region.Mask(vb) = defon;
 
     if (low_order_space)
       low_order_space -> SetDefinedOn (vb, defon);
@@ -2164,7 +2765,6 @@ lot of new non-zero entries in the matrix!\n" << endl;
 			LocalHeap & clh, 
 			const function<void(FESpace::Element,LocalHeap&)> & func)
   {
-    static mutex copyex_mutex;
     const Table<int> & element_coloring = fes.ElementColoring(vb);
 
     const Table<int> & blocks = fes.ElementBlocks(vb);
@@ -2235,43 +2835,13 @@ lot of new non-zero entries in the matrix!\n" << endl;
       }
 
 
-    Exception * ex = nullptr;
-
+    // no task manager: serial, the first exception stops the loop and is passed on unchanged
     for (FlatArray<int> els_of_col : element_coloring)
-      ParallelForRange( IntRange(els_of_col.Size()), [&] ( IntRange r )
-      {
-        LocalHeap lh = clh.Split();
-
-        // lh.ClearValues();
-        
-        for (int i : r)
-          {
-            try
-              {
-                HeapReset hr(lh);
-                FESpace::Element el(fes, ElementId (vb, els_of_col[i]), lh);
-                
-                func (std::move(el), lh);
-              }
-	    
-            catch (const Exception & e)
-              {
-                {
-                  lock_guard<mutex> guard(copyex_mutex);
-                  if (!ex)
-		    ex = new Exception (e);
-                }
-              }
-	    catch (...)
-	      { ; }
-          }
-      // cout << "lh, used size = " << lh.UsedSize() << endl;
-    });
-    
-    if (ex)
-      {
-        throw Exception (*ex);
-      }
+      for (int nr : els_of_col)
+        {
+          HeapReset hr(clh);
+          func (FESpace::Element(fes, ElementId (vb, nr), clh), clh);
+        }
   }
   
 
@@ -2301,6 +2871,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
     shared_ptr<MeshAccess> ma = GetMeshAccess(); 
     int dim   = GetDimension();
+    // dual shapes evaluate cf also on element facets
+    ngfem::CheckContext (cf, MakeCFContext (*ma, CFContext::EVALUATE, reg ? reg->VB() : VOL, BND, false, IsComplex()));
 
     Array<int> cnti(GetNDof());
     cnti = 0;
@@ -2440,13 +3012,13 @@ lot of new non-zero entries in the matrix!\n" << endl;
   void FESpace :: SolveM (CoefficientFunction * rho, BaseVector & vec, Region * definedon,
                           LocalHeap & lh) const
   {
-    cout << "SolveM is only available for L2-space, not for " << typeid(*this).name() << endl;
+    throw Exception ("SolveM is only available for L2-type spaces, not for " + GetClassName());
   }
 
   void FESpace :: ApplyM (CoefficientFunction * rho, BaseVector & vec, Region * definedon,
                           LocalHeap & lh) const
   {
-    cout << "ApplyM is only available for L2-space, not for " << typeid(*this).name() << endl;
+    throw Exception ("ApplyM is only available for L2-type spaces, not for " + GetClassName());
   }
 
 
@@ -2476,6 +3048,13 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
   shared_ptr<BaseMatrix> FESpace :: ConvertL2Operator (shared_ptr<FESpace> l2space) const
   {
+    if (l2space->GetMeshAccess() != ma)
+      throw Exception ("ConvertL2Operator: target space is defined on another mesh");
+    for (const FESpace * fes : { this, (const FESpace*)l2space.get() })
+      if (!fes->GetEvaluator(VOL) || fes->GetEvaluator(VOL)->OnlyOnFacets())
+        throw Exception ("ConvertL2Operator: " + fes->GetClassName() + " has no volume evaluator");
+    if (GetEvaluator(VOL)->Dim() != l2space->GetEvaluator(VOL)->Dim())
+      throw Exception ("ConvertL2Operator: spaces have different value dimensions");
     LocalHeap lh(100000000);
     
     Array<int> classnr(ma->GetNE());
@@ -2525,14 +3104,11 @@ lot of new non-zero entries in the matrix!\n" << endl;
         auto l2evaluator = l2space->GetEvaluator(VOL);
 
         auto trial = make_shared<ProxyFunction>(dynamic_pointer_cast<FESpace>(const_cast<FESpace*>(this)->shared_from_this()),
-                                                false, false, evaluator,
-                                                nullptr, nullptr, nullptr, nullptr, nullptr);
+                                                false, false, evaluator);
         auto trial_l2 = make_shared<ProxyFunction>(l2space, 
-                                                   false, false, l2evaluator,
-                                                   nullptr, nullptr, nullptr, nullptr, nullptr);
+                                                   false, false, l2evaluator);
         auto test_l2  = make_shared<ProxyFunction>(l2space,
-                                                   true, false, l2evaluator,
-                                                   nullptr, nullptr, nullptr, nullptr, nullptr);
+                                                   true, false, l2evaluator);
         shared_ptr<BilinearFormIntegrator> bfi_mass_mixed =
           make_shared<SymbolicBilinearFormIntegrator> (InnerProduct(trial,test_l2), VOL, VOL);
         shared_ptr<BilinearFormIntegrator> bfi_mass_l2 =
@@ -2653,6 +3229,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
   BitArray FESpace :: GetDofs (const Region & reg, const DifferentialOperator * diffop) const
   {
+    if (reg.Mesh() != ma)
+      throw Exception ("GetDofs: region is defined on another mesh");
     BitArray ba(GetNDof());
     ba.Clear();
     for (auto el : Elements(reg.VB()))
@@ -2672,6 +3250,18 @@ lot of new non-zero entries in the matrix!\n" << endl;
     return ba;
   }
 
+  BitArray FESpace :: GetDofs (const MixedRegion & reg, const DifferentialOperator * diffop) const
+  {
+    if (reg.Mesh() != ma)
+      throw Exception ("GetDofs: region is defined on another mesh");
+    BitArray ba(GetNDof());
+    ba.Clear();
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      if (int(vb) <= ma->GetDimension() && reg.Mask(vb).NumSet())
+        ba.Or (GetDofs(reg[vb], diffop));
+    return ba;
+  }
+
   IntRange FESpace :: GetRange (const DifferentialOperator & diffop) const
   {
     return IntRange(0, GetNDof());
@@ -2683,13 +3273,14 @@ lot of new non-zero entries in the matrix!\n" << endl;
   {
     shared_ptr<FESpace> fes = dynamic_pointer_cast<FESpace> (const_cast<FESpace*>(this)->shared_from_this());
 
+    EvaluatorTable evaluators, deriv_evaluators;
+    for (VorB vb : { VOL, BND, BBND, BBBND })
+      {
+        evaluators[vb] = fes->GetEvaluator(vb);
+        deriv_evaluators[vb] = fes->GetFluxEvaluator(vb);
+      }
     auto proxy = make_shared<ProxyFunction>  (fes, testfunction, testfunction ? false : fes->IsComplex(),
-                                              fes->GetEvaluator(),
-                                              fes->GetFluxEvaluator(),
-                                              fes->GetEvaluator(BND),
-                                              fes->GetFluxEvaluator(BND),
-                                              fes->GetEvaluator(BBND),
-                                              fes->GetFluxEvaluator(BBND));
+                                              evaluators, deriv_evaluators);
     
     auto add_diffops = fes->GetAdditionalEvaluators();
     for (int i = 0; i < add_diffops.Size(); i++)
@@ -2720,7 +3311,9 @@ lot of new non-zero entries in the matrix!\n" << endl;
   {
     name="NodalFESpace";
     type = "nodal";
-    
+    if (order != 1 && order != 2)
+      throw Exception ("NodalFESpace supports order 1 and 2, got order " + ToString(order));
+
     prol = make_shared<LinearProlongation> (GetMeshAccess());
 
     if (order >= 2)
@@ -2768,15 +3361,35 @@ lot of new non-zero entries in the matrix!\n" << endl;
 	evaluator[VOL] = make_shared<BlockDifferentialOperator> (evaluator[VOL], dimension);
 	evaluator[BND] = make_shared<BlockDifferentialOperator> (evaluator[BND], dimension);
 	flux_evaluator[VOL] = make_shared<BlockDifferentialOperator> (flux_evaluator[VOL], dimension);
-	flux_evaluator[BND] = make_shared<BlockDifferentialOperator> (flux_evaluator[BND], dimension);
+        if (flux_evaluator[BND])
+          flux_evaluator[BND] = make_shared<BlockDifferentialOperator> (flux_evaluator[BND], dimension);
       }
 
-    
+
   }
 
   NodalFESpace :: ~NodalFESpace ()
   {
     ;
+  }
+
+  // local edge of each midpoint shape of the second-order element; empty: linear element
+  static FlatArray<int> NodalMidpointEdges (ELEMENT_TYPE et, bool hb)
+  {
+    static int segm[] = { 0 };
+    static int trig[] = { 1, 0, 2 };
+    static int quad[] = { 0, 1, 2, 3 };
+    static int tet[] = { 3, 4, 0, 5, 1, 2 };
+    static int hex[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    switch (et)
+      {
+      case ET_SEGM: return FlatArray<int>(1, segm);
+      case ET_TRIG: return FlatArray<int>(3, trig);
+      case ET_TET: return FlatArray<int>(6, tet);
+      case ET_QUAD: return hb ? FlatArray<int>(0, nullptr) : FlatArray<int>(4, quad);
+      case ET_HEX: return hb ? FlatArray<int>(0, nullptr) : FlatArray<int>(12, hex);
+      default: return FlatArray<int>(0, nullptr);
+      }
   }
 
   FiniteElement & NodalFESpace :: GetFE(ElementId ei, Allocator & lh) const
@@ -2799,6 +3412,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
               case ET_PYRAMID: return *(new (lh) FE_Pyramid1);
               case ET_TRIG:    return *(new (lh) FE_Trig2HB);
               case ET_QUAD:    return *(new (lh) ScalarFE<ET_QUAD,1>);
+              case ET_HEX:     return *(new (lh) ScalarFE<ET_HEX,1>);
               case ET_SEGM:    return *(new (lh) FE_Segm2);
               case ET_POINT:   return *(new (lh) FE_Point);
               default:
@@ -2853,7 +3467,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
 
 	       used_vertex[el.Vertices()] = true;
                if (order > 1)
-                 used_edge[el.Edges()] = true;
+                 for (int k : NodalMidpointEdges(el.GetType(), hb_defined))
+                   used_edge[el.Edges()[k]] = true;
 	     });
       }
 
@@ -2861,13 +3476,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
       {
 	size_t ndof = ma->GetNV();
         if (order > 1)
-          {
-            for (auto el : Elements(VOL))
-              for (DofId d : el.GetDofs()) ndof = max2(ndof, size_t(d+1));              
-            
-            for (auto el : Elements(BND))
-              for (DofId d : el.GetDofs()) ndof = max2(ndof, size_t(d+1));           
-          }
+          ndof += ma->GetNEdges();
 	// ndlevel.Append (ndof);
         SetNDof(ndof);
 
@@ -2899,7 +3508,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
          ctofdof[i] = used_vertex[i] ? WIREBASKET_DOF : UNUSED_DOF;
        });
 
-    if(order > 1 && GetNDof() > ma->GetNV())
+    if(order > 1)
       ParallelFor
         (ma->GetNEdges(), [&] (size_t i)
          {
@@ -2922,11 +3531,15 @@ lot of new non-zero entries in the matrix!\n" << endl;
  
   void NodalFESpace :: GetDofNrs (ElementId ei, Array<DofId> & dnums) const
   {
-    if (order == 1)
-      dnums = ma->GetElement(ei).Vertices();
-    else
-      dnums = ma->GetElement(ei).Points();
-      
+    auto el = ma->GetElement(ei);
+    dnums = el.Vertices();
+    if (order > 1)
+      {
+        auto edges = el.Edges();
+        size_t nv = ma->GetNV();
+        for (int k : NodalMidpointEdges(el.GetType(), hb_defined))
+          dnums.Append (nv + edges[k]);
+      }
     if (!DefinedOn (ei)) dnums = -1;
   }
 
@@ -2940,6 +3553,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
   void NodalFESpace :: GetEdgeDofNrs (int ednr, Array<int> & dnums) const
   {
     dnums.SetSize(0);
+    if (order > 1 && used_edge[ednr])
+      dnums.Append (ma->GetNV() + ednr);
   }
 
   void NodalFESpace :: GetFaceDofNrs (int fanr, Array<int> & dnums) const
@@ -3445,7 +4060,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
             }
       }
     return SwitchET(et, [&lh] (auto type) -> FiniteElement&
-                    { return * new (lh) DummyFE<type.ElementType()>(); });
+                    { return * new (lh) ScalarDummyFE<type.ElementType()>(); });
   }
   
   
@@ -3751,7 +4366,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
   MakeProxyFunction (bool testfunction,
                      const function<shared_ptr<ProxyFunction>(shared_ptr<ProxyFunction>)> & addblock) const
   {
-    if (this->GetEvaluator())
+    if (GetEvaluator(VOL) || GetEvaluator(BND))
       return FESpace::MakeProxyFunction (testfunction, addblock);
 
     auto fes = dynamic_pointer_cast<CompoundFESpace> (const_cast<CompoundFESpace*>(this)->shared_from_this());    
@@ -3764,30 +4379,16 @@ lot of new non-zero entries in the matrix!\n" << endl;
                      (testfunction,
                       [&] (shared_ptr<ProxyFunction> proxy)
                       {
-                        // auto addcomp = [] (shared_ptr<DifferentialOperator> diffop, int comp) -> shared_ptr<CompoundDifferentialOperator>
-                        // { return diffop ? make_shared<CompoundDifferentialOperator> (diffop, comp) : nullptr; };
-                        
-                        auto block_eval = make_shared<CompoundDifferentialOperator> (proxy->Evaluator(), i);
-
-                        // auto block_deriv_eval = addcomp (proxy->DerivEvaluator(), i);
-                        shared_ptr <CompoundDifferentialOperator> block_deriv_eval = nullptr;
-                        if (proxy->DerivEvaluator() != nullptr)
-                          block_deriv_eval = make_shared<CompoundDifferentialOperator> (proxy->DerivEvaluator(), i);
-                        shared_ptr <CompoundDifferentialOperator> block_trace_eval = nullptr;
-                        if (proxy->TraceEvaluator() != nullptr)
-                          block_trace_eval = make_shared<CompoundDifferentialOperator> (proxy->TraceEvaluator(), i);
-                        shared_ptr <CompoundDifferentialOperator> block_ttrace_eval = nullptr;
-                        if (proxy->TTraceEvaluator() != nullptr)
-                          block_ttrace_eval = make_shared<CompoundDifferentialOperator> (proxy->TTraceEvaluator(),i);
-                        shared_ptr <CompoundDifferentialOperator> block_trace_deriv_eval = nullptr;
-                        if (proxy->TraceDerivEvaluator() != nullptr)
-                          block_trace_deriv_eval = make_shared<CompoundDifferentialOperator> (proxy->TraceDerivEvaluator(), i);
-                        shared_ptr <CompoundDifferentialOperator> block_ttrace_deriv_eval = nullptr;
-                        if (proxy->TTraceDerivEvaluator() != nullptr)
-                          block_ttrace_deriv_eval = make_shared<CompoundDifferentialOperator> (proxy->TTraceDerivEvaluator(),i);
-                        
-                        auto block_proxy = make_shared<ProxyFunction> (fes, testfunction, fes->IsComplex(),                                                                                                                  block_eval, block_deriv_eval, block_trace_eval, block_trace_deriv_eval,
-                                                                       block_ttrace_eval, block_ttrace_deriv_eval);
+                        auto component = [i] (EvaluatorTable table)
+                        {
+                          for (int j = 0; j < 4; j++)
+                            if (table[j])
+                              table[j] = make_shared<CompoundDifferentialOperator> (table[j], i);
+                          return table;
+                        };
+                        auto block_proxy = make_shared<ProxyFunction> (fes, testfunction, fes->IsComplex(),
+                                                                       component(proxy->Evaluators()),
+                                                                       component(proxy->DerivEvaluators()));
                         
                         SymbolTable<shared_ptr<DifferentialOperator>> add = proxy->GetAdditionalEvaluators();
                         for (int j = 0; j < add.Size(); j++)
@@ -4194,6 +4795,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
   {
     shared_ptr<BaseMatrix> sum;
     auto compoundtrace = dynamic_pointer_cast<CompoundFESpaceAllSame>(tracespace);
+    if (!compoundtrace || compoundtrace->Spaces().Size() != Spaces().Size())
+      throw Exception ("TraceOperator: trace space must be a vector space with " + ToString(Spaces().Size()) + " components");
     for (int i = 0; i < Spaces().Size(); i++)
       {
         auto tracei = ComposeOperators( compoundtrace->EmbeddingOperator(i),
@@ -4262,7 +4865,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
     type = string((symmetric) ? "Sym" : "") + string((skewsymmetric) ? "Skew" : "") + (deviatoric ? "Dev" : "") + "Matrix" + (*this)[0]->type;
 
     for (VorB vb : {VOL, BND, BBND, BBBND})
-      definedon[vb] = space->DefinedOn(vb);
+      definedon_region.Mask(vb) = space->DefinedOn(vb);
   }
   
   string MatrixFESpace :: GetClassName () const
@@ -4292,7 +4895,17 @@ lot of new non-zero entries in the matrix!\n" << endl;
                           bool ainverse,
                           shared_ptr<Region> adefinedon,
                           LocalHeap & alh)
-    : fes(afes), rho(arho), inverse(ainverse), definedon(adefinedon), lh(alh) { ; }
+    : fes(afes), rho(arho), inverse(ainverse), definedon(adefinedon), lh(alh)
+  {
+    CheckMassDensity (*fes, rho.get(), definedon.get());
+  }
+
+  void CheckMassDensity (const FESpace & fes, const CoefficientFunction * rho, const Region * definedon)
+  {
+    if (!rho) return;
+    CheckContext (*rho, MakeCFContext (*fes.GetMeshAccess(), CFContext::EVALUATE,
+                                       definedon ? definedon->VB() : VOL, VOL, false, fes.IsComplex()));
+  }
   
   ApplyMass :: ~ApplyMass()
   { ; } 
@@ -4473,14 +5086,8 @@ lot of new non-zero entries in the matrix!\n" << endl;
     auto fes = CreateFESpace (type, base.GetMeshAccess(), flags);
     if (!flags.AnyFlagDefined("definedon"))
       for (VorB vb : { VOL, BND })
-        if (auto & bdef = base.DefinedOn(vb); bdef.Size())
-          {
-            BitArray defon(bdef.Size());
-            defon.Clear();
-            for (auto i : Range(bdef))
-              if (bdef[i]) defon.SetBit(i);
-            fes->SetDefinedOn(vb, defon);
-          }
+        if (!base.DefinedOnAll(vb))
+          fes->SetDefinedOn(vb, base.DefinedOn(vb));
     fes->Update();
     fes->FinalizeUpdate();
     return fes;

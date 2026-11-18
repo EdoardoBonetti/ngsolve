@@ -18,6 +18,7 @@ namespace ngcomp
   static constexpr int DIM_ELEMENT = D;
   static constexpr int DIM_DMAT = 1;
   static constexpr int DIFFORDER = 0;
+  static constexpr bool ONLY_ON_FACETS = true;
     using FiniteElementType = FacetVolumeFiniteElement<D>;
     
     static IVec<0> GetDimensions() { return IVec<0>(); };
@@ -47,15 +48,9 @@ namespace ngcomp
         }
       else
         {
-          // if (mip.BaseMappedIntegrationPoint::ElementVB() == BND)
-          // if (mip.IP().VB() == BND)
-          if (mip.DimElement() == D-1)
-            {
-              auto& fel = static_cast<const BaseScalarFiniteElement&> (bfel);
-              fel.CalcShape (mip.IP(), mat.Row(0));
-            }
-          else
-            throw Exception("cannot evaluate facet-fe inside element HERE");
+          // boundary element (precondition: no volume points, see the context gate)
+          auto& fel = static_cast<const BaseScalarFiniteElement&> (bfel);
+          fel.CalcShape (mip.IP(), mat.Row(0));
         }
     }
 
@@ -95,8 +90,6 @@ namespace ngcomp
 
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, apply simd");
           fel_facet.Facet(facetnr).Evaluate(mir.IR().Range(r.First(), r.Next()),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)),
                                             y.Row(0).Range(r));
@@ -117,8 +110,6 @@ namespace ngcomp
 
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, add trans simd");
           fel_facet.Facet(facetnr).AddTrans(mir.IR().Range(r.First(), r.Next()),
                                             y.Row(0).Range(r),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)));
@@ -178,6 +169,7 @@ namespace ngcomp
     static constexpr int DIM_ELEMENT = D;
     static constexpr int DIM_DMAT = 1;
     static constexpr int DIFFORDER = 0;
+    static constexpr bool ONLY_ON_FACETS = true;
     
     static IVec<0> GetDimensions() { return IVec<0>(); };
     static bool SupportsVB (VorB checkvb) { return (checkvb==VOL) || (checkvb==BND); }
@@ -206,17 +198,11 @@ namespace ngcomp
         }
       else
         {
-          // if (mip.BaseMappedIntegrationPoint::ElementVB() == BND)
-          // if (mip.IP().VB() == BND)
-          if (mip.DimElement() == D-1)          
-            {
-              const BaseScalarFiniteElement & fel = static_cast<const BaseScalarFiniteElement&> (bfel);
-              fel.CalcShape (mip.IP(), mat.Row(0));
+          // boundary element (precondition: no volume points, see the context gate)
+          const BaseScalarFiniteElement & fel = static_cast<const BaseScalarFiniteElement&> (bfel);
+          fel.CalcShape (mip.IP(), mat.Row(0));
 
-              mat.Row(0).Range(fel.GetNDof()) /= mip.GetMeasure();                        
-            }
-          else
-            throw Exception("cannot evaluate facet-fe inside element");
+          mat.Row(0).Range(fel.GetNDof()) /= mip.GetMeasure();                        
         }
     }
 
@@ -263,8 +249,6 @@ namespace ngcomp
 
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, apply simd");
           fel_facet.Facet(facetnr).Evaluate(mir.IR().Range(r.First(), r.Next()),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)),
                                             y.Row(0).Range(r));
@@ -295,8 +279,6 @@ namespace ngcomp
         hy(j) /= mir[j].GetMeasure();
       IterateFacetBlocks (mir.IR(), [&] (int facetnr, IntRange r)
         {
-          if (facetnr < 0)
-            throw Exception("cannot evaluate facet-fe inside element, add trans simd");
           fel_facet.Facet(facetnr).AddTrans(mir.IR().Range(r.First(), r.Next()),
                                             hy.Range(r),
                                             x.Range(fel_facet.GetFacetDofs(facetnr)));
@@ -358,6 +340,7 @@ namespace ngcomp
     enum { DIM_ELEMENT = D };
     enum { DIM_DMAT = D };
     enum { DIFFORDER = 1 };
+    static constexpr bool ONLY_ON_FACETS = true;
     using FiniteElementType = FacetVolumeFiniteElement<D>;
     static string Name() { return "grad"; }
 
@@ -368,7 +351,7 @@ namespace ngcomp
                                 MAT && mat, LocalHeap & lh)
     {
       int facetnr = mip.IP().FacetNr();
-      if (facetnr >= 0)
+      // precondition: a facet point, see the context gate
         {
           HeapReset hr(lh);
           
@@ -383,10 +366,6 @@ namespace ngcomp
           */
           fel_facet.Facet(facetnr).CalcDShape(mip.IP(), dshaperef);
           mat.Cols(r) = Trans(mip.GetJacobianInverse()) * Trans(dshaperef);
-        }
-      else
-        {
-            throw Exception("cannot evaluate facet-fe inside element");
         }
     }
   };
@@ -700,7 +679,7 @@ namespace ngcomp
       }
 
     highest_order_dc = flags.GetDefineFlag("highest_order_dc");
-    if (order == 0)
+    if (order == 0 || ma->GetDimension() == 1)
       highest_order_dc = false;
 
     hide_highest_order_dc = flags.GetDefineFlag("hide_highest_order_dc");
@@ -1133,6 +1112,9 @@ for the two neighbouring elements. This allows a simple implementation of the Le
   // ------------------------------------------------------------------------
   FiniteElement & FacetFESpace :: GetFE (ElementId ei, Allocator  & lh) const
   {
+    if (!DefinedOn (ei) && ei.VB() == VOL)
+      return NewTypedDummyFE<FacetVolumeDummyFE, ET_SEGM, ET_TRIG, ET_QUAD, ET_TET, ET_PRISM, ET_PYRAMID, ET_HEX> (ma->GetElType(ei), lh);
+
     if (!DefinedOn (ei) || ei.VB() == BBND || ei.VB() == BBBND)
       {
         return
@@ -1171,6 +1153,8 @@ for the two neighbouring elements. This allows a simple implementation of the Le
         auto vnums = ma->GetElVertices(ei);
         switch (ma->GetElType(ei))
           {
+          case ET_POINT:
+            return *new (lh) L2HighOrderFE<ET_POINT> (0);
           case ET_SEGM:
             {
               auto fe1d = new (lh) L2HighOrderFE<ET_SEGM> ();

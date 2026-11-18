@@ -16,6 +16,12 @@
 namespace ngfem
 
 {
+  static void CheckGeoDim (int D, const CFContext & ctx)
+  {
+    if (ctx.dim >= 0 && D != ctx.dim)
+      throw Exception ("declared for dimension " + ToString(D) + ", but the mesh has dimension " + ToString(ctx.dim));
+  }
+
 
   
   
@@ -185,6 +191,11 @@ namespace ngfem
     {
       return "normal vector";
     }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CheckGeoDim (D, ctx);
+    }
     
     using CoefficientFunctionNoDerivative::Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override 
@@ -193,8 +204,6 @@ namespace ngfem
     }
     virtual void Evaluate (const BaseMappedIntegrationPoint & ip, FlatVector<> res) const override 
     {
-      if (ip.DimSpace() != D)
-        throw Exception("illegal dim of normal vector");
       double fac = 1.;
       if (ip.GetTransformation().VB() == BND && inverted_faces.Size())
         {
@@ -217,8 +226,6 @@ namespace ngfem
               if(inverted_faces.Test(ei))
                 fac = -1.;
             }
-          if (ir[0].DimSpace() != D)
-            throw Exception("illegal dim of normal vector");
           // FlatMatrixFixWidth<D> resD(res);
           for (int i = 0; i < ir.Size(); i++)
             res.Row(i).Range(D) = fac * static_cast<const DimMappedIntegrationPoint<D>&>(ir[i]).GetNV();
@@ -265,9 +272,6 @@ namespace ngfem
 
     virtual void Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<Complex> res) const override 
     {
-      if (ir[0].DimSpace() != D)
-	throw Exception("illegal dim of normal vector");
-
       double fac = 1.;
       if (ir.GetTransformation().VB() == BND && inverted_faces.Size())
         {
@@ -405,6 +409,23 @@ namespace ngfem
   public:
     cl_TangentialVectorCF (bool aconsistent)
       : CoefficientFunctionNoDerivative(D,false), consistent(aconsistent) { ; }
+    string GetDescription () const override { return "tangential vector"; }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CheckGeoDim (D, ctx);
+      // FacetNr is an edge number here: a facet of a 2D element, or a
+      // codimension-two entity of a 3D element. A 3D facet is not an edge.
+      if (consistent && ctx.dim >= 0)
+        {
+          bool on_edge = (ctx.ElementDim() == 2 && ctx.OnElementFacet()) ||
+            (ctx.ElementDim() == 3 && !ctx.skeleton && ctx.element_vb == BBND);
+          if (!on_edge)
+            throw Exception ("the consistent tangential vector needs points on element edges: "
+                             "use element_boundary=True or skeleton=True on 2D elements, "
+                             "or dx(element_vb=BBND) on 3D elements (not their facets)");
+        }
+    }
     // virtual int Dimension() const { return D; }
 
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -413,9 +434,6 @@ namespace ngfem
     }
     virtual void Evaluate (const BaseMappedIntegrationPoint & ip, FlatVector<> res) const override
     {
-      if (ip.DimSpace() != D)
-        throw Exception("illegal dim of tangential vector");
-      
       res = static_cast<const DimMappedIntegrationPoint<D>&>(ip).GetTV();
 
       if (consistent)
@@ -423,6 +441,8 @@ namespace ngfem
           auto & trafo = ip.GetTransformation();
           int fnr = ip.IP().FacetNr();
           ELEMENT_TYPE et = trafo.GetElementType();
+          if (et != ET_TRIG && et != ET_TET)
+            throw Exception ("the consistent tangential vector does not support element type " + ToString(et));
           auto e = ElementTopology::GetEdges(et)[fnr];
           int iavnums[] = { 0, 1, 2, 3 };
           FlatArray<int> vnums(4, &iavnums[0]);
@@ -499,6 +519,14 @@ namespace ngfem
     {
       SetDimensions(Array<int>({DIMR,DIMS}));
     }
+    string GetDescription () const override { return "Jacobian matrix"; }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CheckGeoDim (DIMR, ctx);
+      if (ctx.dim >= 0 && DIMS != ctx.ElementDim())
+        throw Exception ("declared for elements of dimension " + ToString(DIMS) + ", but evaluated on elements of dimension " + ToString(ctx.ElementDim()));
+    }
 
     using CoefficientFunctionNoDerivative::Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override 
@@ -508,15 +536,11 @@ namespace ngfem
     
     virtual void Evaluate (const BaseMappedIntegrationPoint & ip, FlatVector<> res) const override 
     {
-      if (ip.DimSpace() != DIMR)
-        throw Exception("illegal dim!");
       res = static_cast<const MappedIntegrationPoint<DIMS,DIMR>&>(ip).GetJacobian().AsVector();
     }
 
     virtual void Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<Complex> res) const override 
     {
-      if (ir[0].DimSpace() != DIMR)
-      	throw Exception("illegal dim!");
       for (int i = 0; i < ir.Size(); i++)
       	res.Row(i).Range(DIMS*DIMR) = static_cast<const MappedIntegrationPoint<DIMS,DIMR>&>(ir[i]).GetJacobian().AsVector();
     }
@@ -575,6 +599,18 @@ namespace ngfem
     {
       SetDimensions(Array<int> ( { D, D } ));
     }
+    string GetDescription () const override { return "Weingarten tensor"; }
+
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CheckGeoDim (D, ctx);
+      if (ctx.dim < 0) return;
+      int eldim = ctx.ElementDim();
+      if (eldim == D && !ctx.OnElementFacet())
+        throw Exception ("on volume elements the Weingarten tensor needs points on facets, use element_boundary=True or skeleton=True");
+      if (eldim < D-1)
+        throw Exception ("needs elements of dimension " + ToString(D-1) + " or " + ToString(D) + ", got dimension " + ToString(eldim));
+    }
 
     void DoArchive(Archive& ar) override
     {
@@ -617,17 +653,12 @@ namespace ngfem
 
     static Mat<D,D-1> FacetJacobian (const ElementTransformation & eltrans, int fnr)
     {
-      if (fnr < 0)
-        throw Exception("WeingartenCF: volume point is not on a facet");
       LocalHeapMem<1000> lh("Weingarten-lh");
       return Facet2ElementTrafo(eltrans.GetElementType()).GetJacobian(fnr,lh);
     }
 
     void Evaluate (const BaseMappedIntegrationPoint & bmip, FlatVector<> res) const override
     {
-      if ( (bmip.DimSpace() != D) || D == 1)
-        throw Exception("illegal dim of Weingarten tensor");
-
       const ElementTransformation & eltrans = bmip.GetTransformation();
 
       if (!eltrans.IsCurvedElement())
@@ -745,6 +776,10 @@ namespace ngfem
     {
       SetDimensions(Array<int> ( { D, 2 } ));
     }
+    string GetDescription () const override { return "vertex tangential vectors"; }
+
+    void CheckContext (const CFContext & ctx) const override
+    { CheckGeoDim (D, ctx); }
 
     using CoefficientFunctionNoDerivative::Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -754,9 +789,6 @@ namespace ngfem
     
     virtual void Evaluate (const BaseMappedIntegrationPoint & ip, FlatVector<> res) const override
     {
-      if (ip.DimSpace() != D)
-        throw Exception("illegal dim of VertexTangentialVector");
-
       //cout << "in VertexTangentialVectorsCF, VB = " << ip.IP().VB() << endl;
 
       if (ip.IP().VB() == BBND)
@@ -843,6 +875,15 @@ namespace ngfem
     {
       SetDimensions(Array<int> ( { D, 2 } ));
     }
+    string GetDescription () const override { return "edge-face tangential vectors"; }
+
+    // edges of volume elements
+    void CheckContext (const CFContext & ctx) const override
+    {
+      CheckGeoDim (D, ctx);
+      if (ctx.dim >= 0 && (ctx.ElementDim() != 3 || ctx.element_vb != BBND))
+        throw Exception ("EdgeFaceTangentialVectors needs points on edges of 3D elements, use dx(element_vb=BBND)");
+    }
 
     using CoefficientFunctionNoDerivative::Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -886,6 +927,8 @@ namespace ngfem
       FlatVector<Vec<3>> normals = ElementTopology::GetNormals<3>(ET_TET);
 
       ELEMENT_TYPE et = trafo.GetElementType();
+      if (et != ET_TET)
+        throw Exception ("EdgeFaceTangentialVectors is implemented for tets only, got " + ToString(et));
       auto edge = ElementTopology::GetEdges(et)[edgenr];
                 
       Vec<3> v1 = ElementTopology::GetVertices<3>(ET_TET)[edge[0]];
@@ -911,9 +954,6 @@ namespace ngfem
 
     virtual void Evaluate (const BaseMappedIntegrationPoint & ip, FlatVector<> res) const override
     {
-      if (ip.DimSpace() != D)
-        throw Exception("illegal dim of EdgeFaceTangentialVector");
-
       //cout << "in EdgeFaceTangentialVectorsCF, VB = " << ip.IP().VB() << endl;
       
       if (ip.IP().VB() == BBND)
@@ -1020,6 +1060,10 @@ namespace ngfem
   {
   public:
     cl_EdgeCurvatureCF () : CoefficientFunctionNoDerivative(D,false) { ; }
+    string GetDescription () const override { return "edge curvature"; }
+
+    void CheckContext (const CFContext & ctx) const override
+    { CheckGeoDim (D, ctx); }
 
     using CoefficientFunctionNoDerivative :: Evaluate;
     virtual double Evaluate (const BaseMappedIntegrationPoint & ip) const override
@@ -1029,9 +1073,6 @@ namespace ngfem
     
     virtual void Evaluate (const BaseMappedIntegrationPoint & bmip, FlatVector<> res) const override
     {
-      if (bmip.DimSpace() != D)
-        throw Exception("illegal dim of EdgeCurvatureCF");
-
 
       // kappa = d_s t,  with  v = F tau,  w = tau^T H tau:  kappa = (w - (v.w)/(v.v) v) / (v.v)
       if (bmip.IP().VB() == BND && bmip.DimElement() == 2)

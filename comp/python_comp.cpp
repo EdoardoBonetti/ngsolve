@@ -191,6 +191,155 @@ static shared_ptr<FESpace> CreateWithClassFlags (py::object fes_class, shared_pt
 void ExportNgcompMesh (py::module &m);
 void ExportReadAnsys (py::module &m);
 
+namespace
+{
+  // heap sizes set by SetHeapSize; a heap is re-created when heap_gen changed
+  std::mutex heapsize_mutex;
+  std::atomic<size_t> glh_size { 10*1000*1000 };
+  std::atomic<size_t> heap_gen { 0 };
+
+  struct ThreadHeaps
+  {
+    std::vector<unique_ptr<LocalHeap>> heaps;   // one per nesting depth
+    std::vector<size_t> gens;
+    size_t depth = 0;
+    size_t busy = 0;    // PyLH or borrowed heaps alive
+  };
+
+  ThreadHeaps & GetThreadHeaps()
+  {
+    static thread_local ThreadHeaps th;
+    return th;
+  }
+
+  // the calling thread's heap, exclusively used until destruction;
+  // not TLHeap(): callees Split() it, and code inside the tasks uses TLHeap() itself
+  class PyLH
+  {
+    ThreadHeaps & th;
+    LocalHeap * lh;
+    void * pos;
+  public:
+    PyLH () : th(GetThreadHeaps())
+    {
+      size_t d = th.depth;
+      size_t gen = heap_gen.load(std::memory_order_acquire);
+      if (d >= th.heaps.size())
+        {
+          th.heaps.resize(d+1);
+          th.gens.resize(d+1);
+        }
+      if (!th.heaps[d] || th.gens[d] != gen)
+        {
+          th.heaps[d] = nullptr;
+          th.heaps[d] = make_unique<LocalHeap>(glh_size.load(std::memory_order_acquire),
+                                               "python-comp lh", true);
+          th.gens[d] = gen;
+        }
+      lh = th.heaps[d].get();
+      pos = lh->GetPointer();
+      th.depth++;
+      th.busy++;
+    }
+    PyLH (const PyLH &) = delete;
+    ~PyLH () { lh->CleanUp(pos); th.depth--; th.busy--; }
+    operator LocalHeap & () { return *lh; }
+  };
+
+  // for objects keeping a LocalHeap& for their lifetime; old ones are never freed
+  LocalHeap & HolderHeap()
+  {
+    static std::mutex m;
+    static LocalHeap * lh = nullptr;
+    static size_t lhgen = 0;
+    std::lock_guard lock(m);
+    size_t gen = heap_gen.load(std::memory_order_acquire);
+    if (!lh || lhgen != gen)
+      {
+        lh = new LocalHeap(glh_size.load(std::memory_order_acquire), "python-comp holder lh", true);
+        lhgen = gen;
+      }
+    return *lh;
+  }
+  std::mutex holder_mutex;
+
+  class PyApplyMass : public ApplyMass
+  {
+  public:
+    PyApplyMass (shared_ptr<FESpace> afes, shared_ptr<CoefficientFunction> arho,
+                 bool ainverse, shared_ptr<Region> adefinedon)
+      : ApplyMass (afes, arho, ainverse, adefinedon, HolderHeap()) { ; }
+
+    shared_ptr<BaseMatrix> InverseMatrix (shared_ptr<BitArray> subset = nullptr) const override
+    { return make_shared<PyApplyMass> (fes, rho, !inverse, definedon); }
+
+    void Apply (BaseVector & vec) const
+    {
+      PyLH plh;
+      if (inverse)
+        fes->SolveM(rho.get(), vec, definedon.get(), plh);
+      else
+        fes->ApplyM(rho.get(), vec, definedon.get(), plh);
+    }
+    void Mult (const BaseVector & v, BaseVector & prod) const override
+    {
+      prod = v;
+      Apply (prod);
+    }
+    void MultAdd (double val, const BaseVector & v, BaseVector & prod) const override
+    {
+      auto hv = prod.CreateVector();
+      hv = v;
+      Apply (hv);
+      prod += val * hv;
+    }
+    void MultAdd (Complex val, const BaseVector & v, BaseVector & prod) const override
+    {
+      auto hv = prod.CreateVector();
+      hv = v;
+      Apply (hv);
+      prod += val * hv;
+    }
+  };
+
+  class PyBilinearFormApplication : public BilinearFormApplication
+  {
+  public:
+    PyBilinearFormApplication (shared_ptr<BilinearForm> abf)
+      : BilinearFormApplication (abf, HolderHeap()) { ; }
+
+    void Mult (const BaseVector & v, BaseVector & prod) const override
+    {
+      v.Cumulate();
+      prod = 0;
+      PyLH plh;
+      bf -> AddMatrix (1, v, prod, plh);
+      prod.SetParallelStatus (DISTRIBUTED);
+    }
+    void MultAdd (double val, const BaseVector & v, BaseVector & prod) const override
+    {
+      v.Cumulate();
+      prod.Distribute();
+      PyLH plh;
+      bf -> AddMatrix (val, v, prod, plh);
+    }
+    void MultAdd (Complex val, const BaseVector & v, BaseVector & prod) const override
+    {
+      v.Cumulate();
+      prod.Distribute();
+      PyLH plh;
+      bf -> AddMatrix (val, v, prod, plh);
+    }
+    void MultTransAdd (double val, const BaseVector & v, BaseVector & prod) const override
+    {
+      v.Cumulate();
+      prod.Distribute();
+      PyLH plh;
+      bf -> AddMatrixTrans (val, v, prod, plh);
+    }
+  };
+}
+
 void NGS_DLL_HEADER ExportNgcomp(py::module &m)
 {
 
@@ -198,63 +347,67 @@ void NGS_DLL_HEADER ExportNgcomp(py::module &m)
   ExportReadAnsys(m);
   //////////////////////////////////////////////////////////////////////////////////////////
 
-  static size_t global_heapsize =
-    (sizeof(size_t) == 8) ? 100000000 : 10000000;
-  // static LocalHeap glh(global_heapsize, "python-comp lh", true);
-
-  // the global variable glh should be replaced by LocalHeapProvider
-  static LocalHeap glh(10*1000*1000, "python-comp lh", true);
-
+  // pool of large heaps, each borrowed exclusively for one call
   class LocalHeapProvider
   {
-    Array<LocalHeap*> heaps;
+    std::vector<unique_ptr<LocalHeap>> heaps;
+    size_t size = (sizeof(size_t) == 8) ? 100000000 : 10000000;
+    size_t gen = 0;
     std::mutex m;
-    
-    class BorrowedLocalHeap 
+
+    class BorrowedLocalHeap
     {
-      LocalHeap * lh;
+      unique_ptr<LocalHeap> lh;
+      size_t gen;
       LocalHeapProvider * provider;
     public:
-      BorrowedLocalHeap (LocalHeap * alh, LocalHeapProvider * aprovider)
-        : lh(alh), provider(aprovider) { }
-    
-      ~BorrowedLocalHeap()
-      {
-        // cout << "returns lh to provider" << endl;
-        provider -> ReturnLH(lh);
-      }
-
-      LocalHeap & LH() { return *lh; }
+      BorrowedLocalHeap (unique_ptr<LocalHeap> alh, size_t agen, LocalHeapProvider * aprovider)
+        : lh(std::move(alh)), gen(agen), provider(aprovider) { GetThreadHeaps().busy++; }
+      BorrowedLocalHeap (const BorrowedLocalHeap &) = delete;
+      ~BorrowedLocalHeap() { GetThreadHeaps().busy--; provider -> ReturnLH(std::move(lh), gen); }
       operator LocalHeap& () { return *lh; }
     };
-    
-  
+
   public:
     BorrowedLocalHeap GetLH()
     {
-      std::lock_guard lock(m);
-      if (heaps.Size())
-        {
-          auto tmp = heaps.Last();
-          heaps.SetSize(heaps.Size()-1);
-          // cout << "reuse existing lh" << endl;        
-          return BorrowedLocalHeap (tmp, this);
-        }
-      
-      // cout << "create new lh" << endl;
-      return BorrowedLocalHeap(new LocalHeap(global_heapsize, "python-comp lh", true), this);
+      size_t s, g;
+      {
+        std::lock_guard lock(m);
+        g = gen;
+        s = size;
+        if (heaps.size())
+          {
+            auto tmp = std::move(heaps.back());
+            heaps.pop_back();
+            return BorrowedLocalHeap (std::move(tmp), g, this);
+          }
+      }
+      return BorrowedLocalHeap(make_unique<LocalHeap>(s, "python-comp lh", true), g, this);
     }
-    
-    void ReturnLH (LocalHeap * lh)
+
+    void ReturnLH (unique_ptr<LocalHeap> lh, size_t g)
+    {
+      lh->CleanUp();
+      std::lock_guard lock(m);
+      if (g == gen)
+        heaps.push_back (std::move(lh));
+    }
+
+    size_t Size()
     {
       std::lock_guard lock(m);
-      heaps.Append (lh);
+      return size;
     }
-    void Clear()
+
+    // borrowed heaps of the old size are freed when returned
+    void SetSize (size_t s)
     {
-        for (auto lh : heaps)
-            delete lh;
-        heaps.SetSize(0);
+      std::vector<unique_ptr<LocalHeap>> old;
+      std::lock_guard lock(m);
+      size = s;
+      gen++;
+      old.swap(heaps);
     }
   };
   static LocalHeapProvider lhp;
@@ -320,7 +473,12 @@ ANY_DOF: Any used dof (LOCAL_DOF or INTERFACE_DOF or WIREBASKET_DOF)
   //////////////////////////////////////////////////////////////////////////////////////////
 
   py::class_<ElementRange, IntRange> (m, "ElementRange")
-    .def(py::init<const MeshAccess&,VorB,IntRange>(), py::arg("mesh"), py::arg("vb"), py::arg("range"))
+    .def(py::init([](const MeshAccess & ma, VorB vb, IntRange range)
+                  {
+                    PyCheckIndex (range.First(), ma.GetNE(vb)+1, "range start");
+                    PyCheckRange (range, ma.GetNE(vb), "element range");
+                    return ElementRange(ma, vb, range);
+                  }), py::arg("mesh"), py::arg("vb"), py::arg("range"), py::keep_alive<1,2>())
     .def("__iter__", [] (ElementRange &er)
       { return py::make_iterator(er.begin(), er.end()); },
       py::keep_alive<0,1>()
@@ -544,7 +702,7 @@ when building the system matrices.
              l.append (ops.GetName(i));
            return l;
          },"returns list of available differential operators")    
-    .def("__diffop__", &ProxyFunction::Evaluator)
+    .def("__diffop__", [] (const spProxy self) { return self->Evaluator(); })
     .def("VSEmbedding",
          [] (const spProxy self) -> optional<Matrix<double>>
          {
@@ -579,8 +737,20 @@ when building the system matrices.
     {
       return DirichletBoundary { self, vbn };
     })
+    .def("__getitem__", [](spProxy self, MixedRegionDescriptor vbn)
+    {
+      return DirichletBoundary { self, vbn };
+    })
+    .def("__getitem__", [](spProxy self, const MixedRegion & reg)
+    {
+      return DirichletBoundary { self, MixedRegionDescriptor(), reg };
+    })
 
     .def("GetDofs", [](spProxy self, const Region& reg)
+    {
+      return self->GetFESpace()->GetDofs(reg, self->Evaluator().get());
+    })
+    .def("GetDofs", [](spProxy self, const MixedRegion& reg)
     {
       return self->GetFESpace()->GetDofs(reg, self->Evaluator().get());
     })
@@ -607,16 +777,28 @@ when building the system matrices.
       else if (cf->Dimension() != pdim)
         throw Exception ("Dirichlet value has dimension "+ToString(cf->Dimension())
                          +", but the trial function has dimension "+ToString(pdim));
-      return DirichletBC { DirichletBoundary { dir.proxy, dir.vbn }, cf };
+      return DirichletBC { DirichletBoundary { dir.proxy, dir.vbn, dir.region }, cf };
     })
     ;
     
   py::class_<DirichletBC> (m, "DirichletBC")
     .def_property_readonly("dirbnd", [](DirichletBC & cond) { return cond.dirbnd; })
     .def_property_readonly("proxy", [](DirichletBC & cond) { return cond.dirbnd.proxy; })
-    .def_property_readonly("vbn", [](DirichletBC & cond) { return cond.dirbnd.vbn; })
-    .def_property_readonly("vb", [](DirichletBC & cond) { return cond.dirbnd.vbn.vb; })
-    .def_property_readonly("name", [](DirichletBC & cond) { return cond.dirbnd.vbn.name; })    
+    .def_property_readonly("vbn", [](DirichletBC & cond) -> py::object
+                           {
+                             // a RegionDescriptor as before, if there is one codimension
+                             if (cond.dirbnd.vbn.NumParts() == 1)
+                               return py::cast(cond.dirbnd.vbn.Single());
+                             return py::cast(cond.dirbnd.vbn);
+                           })
+    .def_property_readonly("vb", [](DirichletBC & cond) { return cond.dirbnd.vbn.Single().vb; })
+    .def_property_readonly("name", [](DirichletBC & cond) { return cond.dirbnd.vbn.Single().name; })
+    .def_property_readonly("region", [](DirichletBC & cond) -> py::object
+                           {
+                             if (auto reg = std::any_cast<MixedRegion>(&cond.dirbnd.region))
+                               return py::cast(*reg);
+                             return py::none();
+                           })
     .def_property_readonly("val", [](DirichletBC & cond) { return cond.val; })    
     ;
   // both may be passed as flag values (e.g. additional_dirbc=[...])
@@ -631,15 +813,35 @@ when building the system matrices.
   m.def("SetHeapSize",
         [](size_t heapsize)
         {
-          if (heapsize > global_heapsize)
+          static size_t tl_heapsize = 50*1000*1000;   // ngcore default
+          if (heapsize > std::numeric_limits<size_t>::max() / max(1, TaskManager::GetMaxThreads()))
+            throw py::value_error("SetHeapSize: heap size too large");
+          std::lock_guard lock(heapsize_mutex);
+          bool grow_glh = heapsize > glh_size.load();
+          bool grow_lhp = heapsize > lhp.Size();
+          // allocate first, keep the old sizes if that fails
+          if (grow_glh || grow_lhp)
+            LocalHeap test(heapsize, "python-comp lh", true);
+          if (grow_glh)
             {
-              global_heapsize = heapsize;
-              glh = LocalHeap (heapsize, "python-comp lh", true);
-              lhp.Clear();
+              glh_size.store(heapsize, std::memory_order_release);
+              heap_gen.fetch_add(1, std::memory_order_release);
             }
-
-          ngcore::SetTLHeapSize(heapsize);
-          
+          if (grow_lhp)
+            lhp.SetSize(heapsize);
+          // ngcore replaces only the calling thread's heap, which a caller up the stack may use
+          if (GetThreadHeaps().busy > 0)
+            return;
+          try
+            {
+              ngcore::SetTLHeapSize(heapsize);
+              tl_heapsize = heapsize;
+            }
+          catch (...)
+            {
+              ngcore::SetTLHeapSize(tl_heapsize);
+              throw;
+            }
         }, py::arg("size"), docu_string(R"raw_string(
 Set a new heapsize.
 
@@ -734,7 +936,10 @@ kwargs : kwargs
                     }
                     flags.SetFlag("dgjumps", dgjumps);
                     if (spaces.Size() == 0)
-                      throw Exception("Compound space must have at least one space");
+                      throw py::value_error("Compound space must have at least one space");
+                    for (auto space : spaces)
+                      if (space->GetMeshAccess() != spaces[0]->GetMeshAccess())
+                        throw py::value_error("spaces are defined on different meshes");
 
                     bool autoupdate = spaces[0]->DoesAutoUpdate();
                     for (auto space : spaces)
@@ -816,6 +1021,11 @@ kwargs : kwargs
                             auto dir_region = py::cast<Region>(dirichlet);
                             flags->SetFlag("dirichlet", dir_region);
                           }
+                        else if(py::isinstance<MixedRegion>(dirichlet))
+                          flags->SetFlag("dirichlet", py::cast<MixedRegion>(dirichlet));
+                        else if(py::isinstance<RegionDescriptor>(dirichlet) || py::isinstance<MixedRegionDescriptor>(dirichlet))
+                          // passed on as it is, the space resolves it on its mesh
+                          flags->SetFlag("dirichlet", py::cast<MixedRegionDescriptor>(dirichlet));
                         else if (py::isinstance<py::str>(dirichlet))
                           {
                             std::regex pattern(dirichlet.cast<string>());
@@ -866,6 +1076,11 @@ kwargs : kwargs
 
                         if (py::isinstance<py::list> (definedon))
                           flags->SetFlag ("definedon", makeCArray<double> (definedon));
+
+                        if (py::isinstance<MixedRegion> (definedon))
+                          flags->SetFlag ("definedon", py::cast<MixedRegion>(definedon));
+                        if (py::isinstance<MixedRegionDescriptor> (definedon))
+                          flags->SetFlag ("definedon", py::cast<MixedRegionDescriptor>(definedon));
 
                         try
                           {
@@ -944,6 +1159,7 @@ kwargs : kwargs
              auto compspace = dynamic_pointer_cast<CompoundFESpace> (self);
              if (!compspace)
                throw py::type_error("'components' is available only for product spaces");
+             PyCheckIndex (comp, compspace->GetNSpaces(), "component");
              space = (*compspace)[comp];
              IntRange range = compspace->GetRange(comp);
              for (auto d : range)
@@ -975,6 +1191,10 @@ kwargs : kwargs
                        }
                      throw Exception("components only available for ProductSpace");                     
                    }, "deprecated, will be only available for ProductSpace")
+    .def_property_readonly("dirichlet", &FESpace::GetDirichletRegion,
+                           "Dirichlet regions of the space (copy) as MixedRegion")
+    .def_property_readonly("definedon", &FESpace::GetDefinedOnMixedRegion,
+                           "Regions the space is defined on (copy) as MixedRegion")
     .def("GetDirichletRegion",
 	 [](shared_ptr<FESpace> self, VorB vb)
 	  {
@@ -989,10 +1209,7 @@ kwargs : kwargs
 	 [](shared_ptr<FESpace> self, VorB vb)
 	  {
             auto region = Region(self->GetMeshAccess(), vb);
-            region.Mask().Clear();
-            const Array<bool> & definedon = self->GetDefinedOn(vb); 
-            for (int i = 0; i < definedon.Size(); i++)
-              if (definedon[i]) region.Mask().SetBit(i);
+            region.Mask() = self->GetDefinedOn(vb);
             return region;
 	  },
          py::arg("vb") = VOL,
@@ -1002,7 +1219,10 @@ kwargs : kwargs
          [] (shared_ptr<FESpace> self, int comp)
          {
            if (auto compspace = dynamic_pointer_cast<CompoundFESpace>(self))
-             return compspace->GetRange(comp);
+             {
+               PyCheckIndex (comp, compspace->GetNSpaces(), "component");
+               return compspace->GetRange(comp);
+             }
            throw Exception("Range only available for ProductSpace");
          }, "deprecated, will be only available for ProductSpace")
 
@@ -1011,6 +1231,7 @@ kwargs : kwargs
                             "number of degrees of freedom")
     .def("GetNDofLevel", [](shared_ptr<FESpace> self, int level)
          {
+           PyCheckIndex (level, self->GetMeshAccess()->GetNLevels(), "level");
            return self->GetNDofLevel(level);
          }, py::arg("level"))
 
@@ -1053,6 +1274,8 @@ region : ngsolve.comp.Region
     .def("SetOrder",
          [](shared_ptr<FESpace> self, ELEMENT_TYPE et, int order)
          {
+           if (order < 0) throw py::value_error("order must be non-negative");
+           FESpace::CheckOrder (order);
            self->SetOrder (et, order);
          },
          py::arg("element_type"),
@@ -1071,6 +1294,8 @@ order : object
     .def("SetOrder",
          [](shared_ptr<FESpace> self, NodeId ni, int order)
          {
+           PyCheckId (*self->GetMeshAccess(), ni);
+           FESpace::CheckOrder (order);
            self->SetOrder(ni, order);
          },
          py::arg("nodeid"),
@@ -1090,6 +1315,7 @@ order : int
     .def("GetOrder",
          [](shared_ptr<FESpace> self, NodeId ni) -> int
          {
+           PyCheckId (*self->GetMeshAccess(), ni);
            return self->GetOrder(ni);
          },
          py::arg("nodeid"),
@@ -1098,7 +1324,14 @@ order : int
     
     .def("Elements", 
          [](shared_ptr<FESpace> self, VorB vb)
-         { return FESpace::ElementRange(self->Elements(vb, glh)); },
+         {
+           self->CheckUpToDate();
+           // keep_alive by hand: py::keep_alive on overloads breaks when an overload is rejected
+           // own heap: the range lives across Python statements and threads
+           py::object res = py::cast(FESpace::ElementRange(self->Elements(vb, LocalHeap(100000, "fes.Elements"))));
+           py::detail::keep_alive_impl (res, py::cast(self));
+           return res;
+         },
          py::arg("VOL_or_BND")=VOL, docu_string(R"raw_string(
 Returns an iterable range of elements.
 
@@ -1109,8 +1342,20 @@ VOL_or_BND : ngsolve.comp.VorB
 
 )raw_string"))
 
+    .def("_CheckDofConsistency", [](shared_ptr<FESpace> self, VorB vb)
+         {
+           self->CheckDofConsistency (vb, true);
+         }, py::arg("vb")=VOL, "test hook: GetFE and GetDofNrs agree on all elements of vb")
+    .def("_CheckElementFamilies", [](shared_ptr<FESpace> self)
+         {
+           LocalHeap lh(10000000, "CheckElementFamilies");
+           self->CheckElementFamilies(lh);
+         }, "test hook: verify that GetFE returns the element families expected by all evaluators")
+
     .def("GetDofNrs", [](shared_ptr<FESpace> self, ElementId ei)
          {
+           PyCheckId (*self->GetMeshAccess(), ei);
+           self->CheckUpToDate();
            Array<DofId> tmp; self->GetDofNrs(ei,tmp);
            return MakePyTuple(tmp);
          }, py::arg("ei"), docu_string(R"raw_string(
@@ -1123,13 +1368,20 @@ ei : ngsolve.comp.ElementId
 )raw_string"))
     .def("Elements",
            [](const FESpace &self, const Region &reg) {
-             auto range = FESpace::ElementRange(self.Elements(reg.VB(), glh))
-               | filter([reg](auto el) { return reg.Mask().Test(el.GetIndex()); });
-             return py::make_iterator(range.begin(), range.end());
+             if (reg.Mesh() != self.GetMeshAccess())
+               throw Exception ("Elements: region is defined on another mesh");
+             auto range = make_shared<FESpace::ElementRange>(self.Elements(reg.VB(), LocalHeap(100000, "fes.Elements")));
+             auto frange = *range | filter([reg](auto el) { return reg.Mask().Test(el.GetIndex()); });
+             py::object it = py::make_iterator(frange.begin(), frange.end());
+             py::detail::keep_alive_impl (it, py::capsule(new shared_ptr<FESpace::ElementRange>(range),
+                                                          [](void * p) { delete static_cast<shared_ptr<FESpace::ElementRange>*>(p); }));
+             return it;
            }, py::keep_alive<0,1>(), py::keep_alive<0,2>())
 
     .def("GetDofNrs", [](shared_ptr<FESpace> self, NodeId ni)
          {
+           PyCheckId (*self->GetMeshAccess(), ni);
+           self->CheckUpToDate();
            Array<DofId> tmp; self->GetDofNrs(ni,tmp);
            return MakePyTuple(tmp);
          }, py::arg("ni"), docu_string(R"raw_string(
@@ -1153,9 +1405,15 @@ region : ngsolve.comp.Region
   input region
 
 )raw_string"))
-    
+    .def ("GetDofs", [](shared_ptr<FESpace> self, const MixedRegion & reg, DifferentialOperator * diffop)
+          {
+            return self->GetDofs(reg, diffop);
+          }, py::arg("region"), py::arg("diffop")=nullptr,
+          "union of the dofs of all VorB parts of a MixedRegion, no closure")
+
     .def("CouplingType", [](shared_ptr<FESpace> self, DofId dofnr) -> COUPLING_TYPE
-         { return self->GetDofCouplingType(dofnr); },
+         { PyCheckIndex (dofnr, self->GetNDof(), "dof number");
+           return self->GetDofCouplingType(dofnr); },
          py::arg("dofnr"), docu_string(R"raw_string(
          Get coupling type of a degree of freedom.
 
@@ -1184,6 +1442,8 @@ coupling_type : ngsolve.comp.COUPLING_TYPE
 
     .def("SetCouplingType", [](shared_ptr<FESpace> self, IntRange dofnrs, COUPLING_TYPE ct)
          {
+           PyCheckIndex (dofnrs.First(), self->GetNDof()+1, "range start");
+           PyCheckRange (dofnrs, self->GetNDof(), "dof range");
            for (auto d : dofnrs)
              self->SetDofCouplingType(DofId(d),ct);
          },
@@ -1206,6 +1466,8 @@ coupling_type : ngsolve.comp.COUPLING_TYPE
     .def_property_readonly("autoupdate", [] (shared_ptr<FESpace> self) {return self->DoesAutoUpdate();})
     .def ("GetFE", [](shared_ptr<FESpace> self, ElementId ei) -> py::object
           {
+            PyCheckId (*self->GetMeshAccess(), ei);
+            self->CheckUpToDate();
             auto fe = shared_ptr<FiniteElement> (&self->GetFE(ei, global_alloc));
             
             if (auto scalfe = dynamic_pointer_cast<BaseScalarFiniteElement> (fe))
@@ -1287,25 +1549,35 @@ coupling : bool
 
     .def("InvM",
          [] (const shared_ptr<FESpace> self,
-             shared_ptr<CoefficientFunction> rho) -> shared_ptr<BaseMatrix>
+             OptPtr<CoefficientFunction> rho) -> shared_ptr<BaseMatrix>
          {
-           return make_shared<ApplyMass> (self, rho, true, nullptr, glh); 
+           return make_shared<PyApplyMass> (self, rho, true, nullptr);
          }, py::arg("rho") = nullptr)
     .def("Mass",
          [] (const shared_ptr<FESpace> self,
-             shared_ptr<CoefficientFunction> rho,
+             OptPtr<CoefficientFunction> rho,
              optional<Region> definedon) -> shared_ptr<BaseMatrix>
          {
            shared_ptr<Region> spdefon;
            if (definedon) spdefon = make_shared<Region> (*definedon);
+           CheckMassDensity (*self, rho.get(), spdefon.get());
            // return make_shared<ApplyMass> (self, rho, false, spdefon, glh);
-           return self->GetMassOperator(rho, spdefon, glh);
+           py::gil_scoped_release release;
+           std::lock_guard lock(holder_mutex);
+           auto op = self->GetMassOperator(rho, spdefon, HolderHeap());
+           auto & opref = *op;
+           if (typeid(opref) == typeid(ApplyMass))
+             return make_shared<PyApplyMass> (self, rho, false, spdefon);
+           return op;
          }, py::arg("rho") = nullptr, py::arg("definedon") = nullptr)
     
     .def("SolveM",
          [] (const shared_ptr<FESpace> self,
-             BaseVector& vec, spCF rho, Region * definedon) 
-         { self->SolveM(rho.get(), vec, definedon, glh); },
+             BaseVector& vec, OptPtr<CoefficientFunction> rho, Region * definedon) 
+         { PyCheckSize (vec.Size(), self->GetNDof(), "vector size");
+           CheckMassDensity (*self, rho.get(), definedon);
+           PyLH lh;
+           self->SolveM(rho.get(), vec, definedon, lh); },
          py::arg("vec"), py::arg("rho")=nullptr, py::arg("definedon")=nullptr, docu_string(R"raw_string(
          Solve with the mass-matrix. Available only for L2-like spaces.
 
@@ -1320,8 +1592,11 @@ rho : ngsolve.fem.CoefficientFunction
 )raw_string"))
     .def("ApplyM",
          [] (const shared_ptr<FESpace> self,
-             BaseVector& vec, spCF rho, Region * definedon)
-         { self->ApplyM(rho.get(), vec, definedon, glh); },
+             BaseVector& vec, OptPtr<CoefficientFunction> rho, Region * definedon)
+         { PyCheckSize (vec.Size(), self->GetNDof(), "vector size");
+           CheckMassDensity (*self, rho.get(), definedon);
+           PyLH lh;
+           self->ApplyM(rho.get(), vec, definedon, lh); },
          py::arg("vec"), py::arg("rho")=nullptr, py::arg("definedon")=nullptr,
          "Apply mass-matrix. Available only for L2-like spaces")
     .def ("TraceOperator", [] (shared_ptr<FESpace> self, shared_ptr<FESpace> tracespace,
@@ -1337,12 +1612,18 @@ rho : ngsolve.fem.CoefficientFunction
     .def ("GetTrace", [] (shared_ptr<FESpace> self, const FESpace & tracespace,
                           BaseVector & in, BaseVector & out, bool avg)
           {
-            self->GetTrace(tracespace, in, out, avg, glh);
+            PyCheckSize (in.Size(), self->GetNDof(), "input vector size");
+            PyCheckSize (out.Size(), tracespace.GetNDof(), "output vector size");
+            PyLH lh;
+            self->GetTrace(tracespace, in, out, avg, lh);
           })
     .def ("GetTraceTrans", [] (shared_ptr<FESpace> self, const FESpace & tracespace,
                                BaseVector & in, BaseVector & out, bool avg)
           {
-            self->GetTraceTrans(tracespace, in, out, avg, glh);
+            PyCheckSize (in.Size(), tracespace.GetNDof(), "input vector size");
+            PyCheckSize (out.Size(), self->GetNDof(), "output vector size");
+            PyLH lh;
+            self->GetTraceTrans(tracespace, in, out, avg, lh);
           })
     
     .def("__eq__",
@@ -1352,6 +1633,8 @@ rho : ngsolve.fem.CoefficientFunction
          }, py::arg("space"))
     
     .def("__mul__", [] (shared_ptr<FESpace> space1, shared_ptr<FESpace> space2) {
+        if (space1->GetMeshAccess() != space2->GetMeshAccess())
+          throw py::value_error("spaces are defined on different meshes");
         bool is_complex = space1->IsComplex();
         if (is_complex != space2->IsComplex())
           throw Exception("Product space must consist of all real or all complex spaces");
@@ -1390,6 +1673,8 @@ rho : ngsolve.fem.CoefficientFunction
       })
 
     .def("__pow__", [] (shared_ptr<FESpace> space, int p) {
+        if (p <= 0)
+          throw py::value_error("power must be positive");
         bool is_complex = space->IsComplex();
         int dim = space->GetDimension();
         Flags flags;
@@ -1502,7 +1787,10 @@ Example:
             
           Flags flags;
           if (spaces.Size() == 0)
-            throw Exception("Product space must have at least one space");
+            throw py::value_error("Product space must have at least one space");
+          for (auto space : spaces)
+            if (space->GetMeshAccess() != spaces[0]->GetMeshAccess())
+              throw py::value_error("spaces are defined on different meshes");
           /*
           int dim = spaces[0]->GetDimension();
           for (auto space : spaces)
@@ -1562,6 +1850,7 @@ Example:
     .def("Range",
          [] (shared_ptr<CompoundFESpace> self, int comp)
          {
+           PyCheckIndex (comp, self->GetNSpaces(), "component");
            return self->GetRange(comp);
          },
          py::arg("component"), docu_string(R"raw_string(
@@ -1576,6 +1865,7 @@ component : int
 
     .def("Embedding", [] (shared_ptr<CompoundFESpace> self, int comp)
          {
+           PyCheckIndex (comp, self->GetNSpaces(), "component");
            return self->EmbeddingOperator(comp);
            // return make_shared<Embedding> (self->GetNDof(), self->GetRange(comp), self->IsComplex());
          },
@@ -1595,6 +1885,7 @@ component : int
 
     .def("Restriction", [] (shared_ptr<CompoundFESpace> self, int comp)
          {
+           PyCheckIndex (comp, self->GetNSpaces(), "component");
            return self->RestrictionOperator(comp);
            // return make_shared<Embedding> (self->GetNDof(), self->GetRange(comp), self->IsComplex());
          },
@@ -1642,6 +1933,8 @@ component : int
           if (interleaved)
             flags.SetFlag("interleaved");
           int sdim = optdim.value_or (space->GetSpatialDimension());
+          if (sdim < 1)
+            throw py::value_error("dim must be positive");
           auto vecspace = make_shared<CompoundFESpaceAllSame> (space, sdim, flags);
           vecspace->SetDoSubspaceUpdate(false);
           vecspace->Update();
@@ -1681,6 +1974,12 @@ component : int
           if (skewsymmetric) flags.SetFlag("skewsymmetric");          
           flags.SetFlag("autoupdate", autoupdate || space->DoesAutoUpdate());
           int sdim = optdim.value_or (space->GetSpatialDimension());
+          if (sdim < 1)
+            throw py::value_error("dim must be positive");
+          int ncomp = skewsymmetric ? sdim*(sdim-1)/2 : (symmetric ? sdim*(sdim+1)/2 : sdim*sdim);
+          if (deviatoric && !skewsymmetric) ncomp--;
+          if (ncomp < 1)
+            throw py::value_error("matrix space has no components for this dim and symmetry");
           auto matspace = make_shared<MatrixFESpace> (space, sdim, flags);
           matspace->SetDoSubspaceUpdate(false);
           matspace->Update();
@@ -1692,6 +1991,20 @@ component : int
         }), py::arg("space"), py::arg("dim")=nullopt, py::arg("symmetric")=false,
          py::arg("deviatoric")=false, py::arg("skewsymmetric")=false,
         py::arg("autoupdate")=false)
+    .def(py::pickle([] (py::object pyfes)
+                    {
+                      auto fes = py::cast<shared_ptr<MatrixFESpace>>(pyfes);
+                      return py::make_tuple((*fes)[0], fes->GetVDim(), fes->GetFlags(), pyfes.attr("__dict__"));
+                    },
+                    [] (py::tuple state)
+                    {
+                      auto fes = make_shared<MatrixFESpace>(state[0].cast<shared_ptr<FESpace>>(),
+                                                            state[1].cast<int>(), state[2].cast<Flags>());
+                      fes->Update();
+                      fes->FinalizeUpdate();
+                      py::cast(fes).attr("__dict__") = state[3];
+                      return fes;
+                    }))
     ;
   
   ExportFESpace<HCurlHighOrderFESpace> (m, "HCurl")
@@ -2017,6 +2330,18 @@ fespace : ngsolve.comp.FESpace
                     connect_auto_update(hiddenfes.get());
                     return hiddenfes;
                   }), py::arg("fespace"))
+    .def(py::pickle([](const HiddenFESpace & fes)
+                    {
+                      return py::make_tuple(fes.GetBaseSpace(), fes.GetFlags());
+                    },
+                    [] (py::tuple state)
+                    {
+                      auto fes = make_shared<HiddenFESpace>(state[0].cast<shared_ptr<FESpace>>(), state[1].cast<Flags>());
+                      fes->Update();
+                      fes->FinalizeUpdate();
+                      connect_auto_update(fes.get());
+                      return fes;
+                    }))
     ;
 
 
@@ -2036,6 +2361,18 @@ fespace : ngsolve.comp.FESpace
                     connect_auto_update(refes.get());
                     return refes;
                   }), py::arg("fespace"), py::arg("autoupdate")=false)
+    .def(py::pickle([](const ReorderedFESpace & fes)
+                    {
+                      return py::make_tuple(fes.GetBaseSpace(), fes.GetFlags());
+                    },
+                    [] (py::tuple state)
+                    {
+                      auto fes = make_shared<ReorderedFESpace>(state[0].cast<shared_ptr<FESpace>>(), state[1].cast<Flags>());
+                      fes->Update();
+                      fes->FinalizeUpdate();
+                      connect_auto_update(fes.get());
+                      return fes;
+                    }))
     .def("GetClusters", &ReorderedFESpace::GetClusters)
     /*
     .def(py::pickle([](const PeriodicFESpace* per_fes)
@@ -2189,6 +2526,23 @@ active_dofs : BitArray or None
        return pfes;
 
      }))
+    .def(py::pickle([](const PlateauFESpace & fes)
+                    {
+                      py::list plateaus;
+                      for (auto & reg : fes.GetPlateaus())
+                        plateaus.append(reg);
+                      return py::make_tuple(fes.GetBaseSpace(), plateaus);
+                    },
+                    [] (py::tuple state)
+                    {
+                      Array<Region> plateaus;
+                      for (auto reg : state[1].cast<py::list>())
+                        plateaus.Append (reg.cast<Region>());
+                      auto fes = make_shared<PlateauFESpace>(state[0].cast<shared_ptr<FESpace>>(), std::move(plateaus));
+                      fes->Update();
+                      fes->FinalizeUpdate();
+                      return fes;
+                    }))
     ;
    
    py::class_<GlobalInterfaceSpace, shared_ptr<GlobalInterfaceSpace>,
@@ -2212,6 +2566,36 @@ active_dofs : BitArray or None
           "periodic"_a = false, "periodicu"_a = false,
           "periodicv"_a = false, "order"_a = 3, "complex"_a = false,
           "polar"_a = false, "autoupdate"_a = false)
+     .def(py::pickle([](const GlobalInterfaceSpace & fes)
+                     {
+                       auto & flags = fes.GetFlags();
+                       py::object definedon = py::none();
+                       if (flags.AnyFlagDefined("definedon"))
+                         definedon = py::cast(std::any_cast<Region>(flags.GetAnyFlag("definedon")));
+                       return py::make_tuple(fes.GetMeshAccess(),
+                                             std::any_cast<shared_ptr<CoefficientFunction>>(flags.GetAnyFlag("mapping")),
+                                             definedon,
+                                             flags.GetDefineFlag("periodic"), flags.GetDefineFlag("periodicu"),
+                                             flags.GetDefineFlag("periodicv"), fes.GetOrder(),
+                                             flags.GetDefineFlag("complex"), flags.GetDefineFlag("polar"),
+                                             flags.GetDefineFlag("autoupdate"));
+                     },
+                     [] (py::tuple state)
+                     {
+                       optional<Region> definedon;
+                       if (!state[2].is_none()) definedon = state[2].cast<Region>();
+                       auto fes = CreateGlobalInterfaceSpace(state[0].cast<shared_ptr<MeshAccess>>(),
+                                                             state[1].cast<shared_ptr<CoefficientFunction>>(),
+                                                             definedon,
+                                                             state[3].cast<bool>(), state[4].cast<bool>(),
+                                                             state[5].cast<bool>(), state[6].cast<int>(),
+                                                             state[7].cast<bool>(), state[8].cast<bool>(),
+                                                             state[9].cast<bool>());
+                       fes->Update();
+                       fes->FinalizeUpdate();
+                       connect_auto_update(fes.get());
+                       return fes;
+                     }))
      ;
 
 
@@ -2234,9 +2618,9 @@ active_dofs : BitArray or None
                       shared_ptr<GridFunctionCoefficientFunction> ret;
                       if (generated_from_deriv)
                         ret = make_shared<GridFunctionCoefficientFunction> (gf,
-                                                                             fes->GetFluxEvaluator(),
-                                                                             fes->GetFluxEvaluator(BND),
-                                                                             fes->GetFluxEvaluator(BBND));
+                                                                             EvaluatorTable (fes->GetFluxEvaluator(),
+                                                                                             fes->GetFluxEvaluator(BND),
+                                                                                             fes->GetFluxEvaluator(BBND), nullptr));
                       
                       else if
                         (fes->GetAdditionalEvaluators().Used(generated_from_operator))
@@ -2247,12 +2631,16 @@ active_dofs : BitArray or None
                             {
                             case VOL:
                               ret = make_shared<GridFunctionCoefficientFunction> (gf, diffop);
+                              break;
                             case BND:
                               ret = make_shared<GridFunctionCoefficientFunction> (gf, nullptr,diffop);
+                              break;
                             case BBND:
                               ret = make_shared<GridFunctionCoefficientFunction> (gf, nullptr,nullptr,diffop);
+                              break;
                             case BBBND:
                               ret = make_shared<GridFunctionCoefficientFunction> (gf, nullptr,nullptr,nullptr,diffop);
+                              break;
                             }
                         }
                       if(!ret)
@@ -2278,6 +2666,9 @@ active_dofs : BitArray or None
                                  py::kwargs kwargs)
     {
       auto flags = CreateFlagsFromKwArgs(kwargs, gf_class);
+      // multidim=0: empty, filled by AddMultiDimComponent
+      if (!(flags.GetNumFlag("multidim", 1) >= 0 && flags.GetNumFlag("multidim", 1) <= std::numeric_limits<int>::max()))
+        throw py::value_error("multidim must be non-negative and fit into an int");
       flags.SetFlag("novisual");
       auto gf = CreateGridFunction(fes, name, flags);
       gf->Update();
@@ -2442,6 +2833,11 @@ parallel : bool
            if (py::extract<Region&> (definedon).check())
              reg = &py::extract<Region&>(definedon)();
            
+           PyCheckIndex (mdcomp, self->GetMultiDim(), "mdcomp");
+           PyCheckBonusOrder (bonus_intorder);
+           if (definedonelements)
+             PyCheckSize ((*definedonelements)->Size(),
+                          self->GetMeshAccess()->GetNE(reg ? reg->VB() : vb), "definedonelements size");
            py::gil_scoped_release release;
 
            /*
@@ -2454,6 +2850,8 @@ parallel : bool
              }
            */
            
+            PyLH plh;
+            LocalHeap & glh = plh;
             if(tpspace)
             {
               Transfer2TPMesh(cf.get(),self.get(),glh);
@@ -2508,6 +2906,7 @@ bonus_intorder : int
          [](shared_ptr<GF> self, spCF cf,
             py::object definedon, int mdcomp, int bonus_intorder)
          {
+           PyCheckIndex (mdcomp, self->GetMultiDim(), "mdcomp");
            Region * reg = nullptr;
            if (py::extract<Region&> (definedon).check())
              reg = &py::extract<Region&>(definedon)();
@@ -2526,6 +2925,25 @@ bonus_intorder : int
       Region reg(self->GetFESpace()->GetMeshAccess(), namevb.vb, namevb.name);
       self->GetFESpace()->Interpolate(*cf, self->GetVector(), &reg, lhp.GetLH());
     }, py::arg("namevb"),py::arg("cf"))
+    .def("__setitem__", [](shared_ptr<GF> self, MixedRegionDescriptor rd, spCF cf) {
+      // from the highest dimension down, the lower ones have the last word
+      for (auto vb : { VOL, BND, BBND, BBBND })
+        if (rd.names[vb])
+          {
+            Region reg(self->GetFESpace()->GetMeshAccess(), vb, *rd.names[vb]);
+            self->GetFESpace()->Interpolate(*cf, self->GetVector(), &reg, lhp.GetLH());
+          }
+    }, py::arg("descriptor"),py::arg("cf"))
+    .def("__setitem__", [](shared_ptr<GF> self, const MixedRegion & mr, spCF cf) {
+      if (mr.Mesh() != self->GetFESpace()->GetMeshAccess())
+        throw Exception("the region belongs to another mesh than the GridFunction");
+      for (auto vb : { VOL, BND, BBND, BBBND })
+        if (mr.Mask(vb).NumSet())
+          {
+            Region reg = mr[vb];
+            self->GetFESpace()->Interpolate(*cf, self->GetVector(), &reg, lhp.GetLH());
+          }
+    }, py::arg("region"),py::arg("cf"))
 
     
     .def_property_readonly("name", &GridFunction::GetName, "Name of the Gridfunction")
@@ -2567,7 +2985,11 @@ bonus_intorder : int
     
     .def_property_readonly("vec",
                            [](shared_ptr<GF> self)
-                           { return self->GetVectorPtr(); },
+                           {
+                             if (self->GetMultiDim() == 0)
+                               throw py::value_error("GridFunction with multidim=0 has no vector, use AddMultiDimComponent");
+                             return self->GetVectorPtr();
+                           },
                            "coefficient vector")
 
     .def_property_readonly("vecs", 
@@ -2672,9 +3094,18 @@ VOL_or_BND : ngsolve.comp.VorB
     .def("__call__", 
          [](shared_ptr<GF> self, double x, double y, double z, VorB vb)
           {
+            LocalHeap & glh = TLHeap();
             HeapReset hr(glh);
             auto space = self->GetFESpace();
-            auto evaluator = space->GetEvaluator();
+            if (vb != VOL && vb != BND)
+              throw Exception ("GridFunction(x,y,z,vb) supports only VOL and BND points");
+            auto evaluator = space->GetEvaluator(vb);
+            if (!evaluator)
+              throw Exception (space->GetClassName() + " has no evaluator for " + ToString(vb) + " points");
+            if (evaluator->OnlyOnFacets())
+              throw Exception (space->GetClassName() + " cannot be evaluated inside elements");
+            if (self->GetLevelUpdated() < space->GetMeshAccess()->GetNLevels())
+              throw Exception ("GridFunction is not up to date with its mesh (refined without Update)");
             IntegrationPoint ip;
             // int elnr = -1;
             ElementId ei(VOL,-1);
@@ -2734,7 +3165,16 @@ diffop : ngsolve.fem.DifferentialOperator
 
 )raw_string"))
 
-    .def("AddMultiDimComponent", &GridFunction::AddMultiDimComponent,
+    .def("AddMultiDimComponent", [](GridFunction & self, BaseVector & vec, bool copy)
+         {
+           auto fes = self.GetFESpace();
+           PyCheckSize (vec.Size(), fes->GetNDof(), "vector size");
+           if (vec.EntrySize() != fes->GetDimension() * (fes->IsComplex() ? 2 : 1))
+             throw py::value_error("vector entry size does not fit the space dimension");
+           if (vec.IsComplex() != fes->IsComplex())
+             throw py::value_error("vector must have the same scalar type as the gridfunction");
+           self.AddMultiDimComponent (vec, copy);
+         },
          py::arg("vec"), py::arg("copy")=true)
     ;
 
@@ -2804,9 +3244,10 @@ diffop : ngsolve.fem.DifferentialOperator
                         VorB element_vb, bool skeleton,
                         int bonus_intorder,
                         std::map<ELEMENT_TYPE,IntegrationRule> intrules,
-                        shared_ptr<GridFunction> deformation,
+                        OptPtr<GridFunction> deformation,
                         shared_ptr<BitArray> definedonelements)
          {
+           PyCheckBonusOrder (bonus_intorder);
            if (element_boundary) element_vb = BND;
            auto dx = DifferentialSymbol(self.vb, element_vb, skeleton, /* defon, */ bonus_intorder);
            if (definedon)
@@ -3159,7 +3600,13 @@ integrator : ngsolve.fem.BFI
     .def("Assemble", [](shared_ptr<BilinearForm> self, bool reallocate)
          {
            // self->ReAssemble(glh,reallocate);
-           self->ReAssemble(lhp.GetLH(),reallocate);           
+           if (self->NonAssemble())
+             {
+               std::lock_guard lock(holder_mutex);
+               self->ReAssemble(HolderHeap(),reallocate);
+             }
+           else
+             self->ReAssemble(lhp.GetLH(),reallocate);
            return self;
          }, py::call_guard<py::gil_scoped_release>(),
          py::arg("reallocate")=false, docu_string(R"raw_string(
@@ -3176,7 +3623,7 @@ reallocate : bool
                                          {
                                            if (self->NonAssemble())
                                              {
-                                               auto app = make_shared<BilinearFormApplication> (self, glh);
+                                               auto app = make_shared<PyBilinearFormApplication> (self);
                                                if (self->GetTrialSpace()->IsParallel())
                                                  return make_shared<ParallelMatrix>(app,
                                                                                     self->GetTrialSpace()->GetParallelDofs(),
@@ -3192,7 +3639,10 @@ reallocate : bool
     .def ("GetMatrixLevel", [](shared_ptr<BF> self, optional<int> level)
     {
       if (level)
-        return self->GetMatrixPtr(*level);
+        {
+          PyCheckIndex (*level, self->GetNLevels(), "level");
+          return self->GetMatrixPtr(*level);
+        }
       else
         return self->GetMatrixPtr();
     }, py::arg("level")=nullopt, "returns matrix from multigrid level, default is finest level")
@@ -3222,6 +3672,10 @@ reallocate : bool
     }, py::arg("gfu"))
     .def("__call__", [](BF & self, const GridFunction & u, const GridFunction & v)
           {
+            if (!self.GetNLevels())
+              throw py::type_error("matrix not ready - assemble bilinearform first");
+            PyCheckSize (u.GetVector().Size(), self.GetTrialSpace()->GetNDof(), "gfu vector size");
+            PyCheckSize (v.GetVector().Size(), self.GetTestSpace()->GetNDof(), "gfv vector size");
             auto au = self.GetMatrix().CreateColVector();
             au = self.GetMatrix() * u.GetVector();
             return InnerProduct (au, v.GetVector());
@@ -3229,6 +3683,7 @@ reallocate : bool
 
     .def("Energy",[](BF & self, shared_ptr<BaseVector> x)
           {
+            PyCheckSize (x->Size(), self.GetTrialSpace()->GetNDof(), "vector size");
             return self.Energy(*x, lhp.GetLH());
           }, py::call_guard<py::gil_scoped_release>(), py::arg("x"), docu_string(R"raw_string(
 Computes the energy of EnergyIntegrators like SymbolicEnergy for given input vector.
@@ -3242,6 +3697,8 @@ x : ngsolve.la.BaseVector
     
     .def("Apply", [](BF & self, BaseVector& x, BaseVector & y)
 	  {
+            PyCheckSize (x.Size(), self.GetTrialSpace()->GetNDof(), "x vector size");
+            PyCheckSize (y.Size(), self.GetTestSpace()->GetNDof(), "y vector size");
 	    self.ApplyMatrix (x, y, lhp.GetLH());
 	  }, py::call_guard<py::gil_scoped_release>(),
          py::arg("x"),py::arg("y"), docu_string(R"raw_string(
@@ -3260,12 +3717,15 @@ y : ngsolve.BaseVector
 
     .def ("Apply", [](shared_ptr<BilinearForm> self, shared_ptr<BaseVector> x)
           {
-            shared_ptr<BaseMatrix> app = make_shared<BilinearFormApplication> (self, glh);
+            PyCheckSize (x->Size(), self->GetTrialSpace()->GetNDof(), "vector size");
+            shared_ptr<BaseMatrix> app = make_shared<PyBilinearFormApplication> (self);
             return DynamicVectorExpression(make_shared<DynamicMatVecExpression>(app,x));
           }, py::arg("u"))
     
     .def("ComputeInternal", [](BF & self, BaseVector & u, BaseVector & f)
 	  {
+            PyCheckSize (u.Size(), self.GetTrialSpace()->GetNDof(), "u vector size");
+            PyCheckSize (f.Size(), self.GetTrialSpace()->GetNDof(), "f vector size");
 	    self.ComputeInternal (u, f, lhp.GetLH() );
 	  }, py::call_guard<py::gil_scoped_release>(),
          py::arg("u"),py::arg("f"), docu_string(R"raw_string(
@@ -3285,7 +3745,14 @@ f : ngsolve.la.BaseVector
     .def("AssembleLinearization", [](BF & self, BaseVector & ulin,
                                      bool reallocate)
 	  {
-	    self.AssembleLinearization (ulin, lhp.GetLH(), reallocate);
+            PyCheckSize (ulin.Size(), self.GetTrialSpace()->GetNDof(), "vector size");
+            if (self.NonAssemble())
+              {
+                std::lock_guard lock(holder_mutex);
+                self.AssembleLinearization (ulin, HolderHeap(), reallocate);
+              }
+            else
+              self.AssembleLinearization (ulin, lhp.GetLH(), reallocate);
 	  }, py::call_guard<py::gil_scoped_release>(),
          py::arg("ulin"), py::arg("reallocate")=false,
          docu_string(R"raw_string(
@@ -3300,6 +3767,8 @@ ulin : ngsolve.la.BaseVector
 
     .def("Flux", [](BF & self, shared_ptr<GridFunction> gf) -> spCF
           {
+            if (self.NumIntegrators() == 0)
+              throw Exception ("BilinearForm.Flux: the form has no integrators");
             return make_shared<GridFunctionCoefficientFunction> (gf, self.GetIntegrator(0));
           }, py::arg("gf"), docu_string(R"raw_string(
 
@@ -3440,7 +3909,21 @@ integrator : ngsolve.fem.LFI
          { (*self)+=lfi; return self; }, py::arg("lfi"))
 
     .def("__iadd__",[](shared_ptr<LF> self, shared_ptr<PointEvaluationFunctional> lfi)
-         { (*self)+=lfi; return self; }, py::arg("lfi"))
+         {
+           // evaluated with test-functions at a point inside a volume element of the space
+           if (lfi->cf->Dimension() != 1)
+             throw Exception ("point evaluation functional needs a scalar expression, got dimension " + ToString(lfi->cf->Dimension()));
+           auto fes = self->GetFESpace();
+           CFContext ctx = MakeCFContext (*fes->GetMeshAccess(), CFContext::LINEAR, VOL, VOL, false, fes->IsComplex());
+           ctx.testspace = fes;
+           CheckContext (*lfi->cf, ctx);
+           bool has_test = false;
+           lfi->cf->TraverseDAG ([&] (CoefficientFunction & c)
+             { if (auto p = dynamic_cast<ProxyFunction*> (&c); p && p->IsTestFunction()) has_test = true; });
+           if (!has_test)
+             throw Exception ("point evaluation functional needs a test-function");
+           (*self)+=lfi; return self;
+         }, py::arg("lfi"))
 
     .def("__iadd__", [](shared_ptr<LF> self, shared_ptr<SumOfIntegrals> sum) 
          {
@@ -3498,13 +3981,38 @@ integrator : ngsolve.fem.LFI
 
   ////////////////////////////// Prolongation ///////////////////////////////
 
+  auto check_finelevel = [] (const Prolongation & prol, int finelevel)
+    {
+      if (finelevel < 1)
+        throw py::index_error("finelevel " + std::to_string(finelevel) + " must be at least 1");
+      try { prol.LevelDofs(finelevel); }
+      catch (const Exception &) { throw py::index_error("finelevel " + std::to_string(finelevel) + " out of range"); }
+    };
+
   py::class_<Prolongation, shared_ptr<Prolongation>> (m, "Prolongation")
-    .def ("Prolongate", &Prolongation::ProlongateInline, py::arg("finelevel"), py::arg("vec"))
-    .def ("Restrict", &Prolongation::RestrictInline, py::arg("finelevel"), py::arg("vec"))
-    .def ("CreateMatrix", &Prolongation::CreateProlongationMatrix, py::arg("finelevel"))
-    .def ("LevelDofs", &Prolongation::LevelDofs, py::arg("level"))
-    .def ("Operator", [](shared_ptr<Prolongation> prol, int level) -> shared_ptr<BaseMatrix>
+    .def ("Prolongate", [check_finelevel] (Prolongation & prol, int finelevel, BaseVector & vec)
           {
+            check_finelevel (prol, finelevel);
+            if (vec.Size() < prol.LevelDofs(finelevel).Size())
+              throw py::value_error("vector too short for level " + std::to_string(finelevel));
+            prol.ProlongateInline (finelevel, vec);
+          }, py::arg("finelevel"), py::arg("vec"))
+    .def ("Restrict", [check_finelevel] (Prolongation & prol, int finelevel, BaseVector & vec)
+          {
+            check_finelevel (prol, finelevel);
+            if (vec.Size() < prol.LevelDofs(finelevel).Size())
+              throw py::value_error("vector too short for level " + std::to_string(finelevel));
+            prol.RestrictInline (finelevel, vec);
+          }, py::arg("finelevel"), py::arg("vec"))
+    .def ("CreateMatrix", [check_finelevel] (Prolongation & prol, int finelevel)
+          {
+            check_finelevel (prol, finelevel);
+            return prol.CreateProlongationMatrix (finelevel);
+          }, py::arg("finelevel"))
+    .def ("LevelDofs", &Prolongation::LevelDofs, py::arg("level"))
+    .def ("Operator", [check_finelevel] (shared_ptr<Prolongation> prol, int level) -> shared_ptr<BaseMatrix>
+          {
+            check_finelevel (*prol, level);
             return make_shared<ngmg::ProlongationOperator>(prol, level);
           }, py::arg("finelevel"))
     ;
@@ -3668,7 +4176,7 @@ integrator : ngsolve.fem.LFI
     (m,"LocalPreconditioner", LocalPreconditioner::GetDocu().GetPythonDocString().c_str());
   
   pre_local
-    .def(py::init([pre_local](shared_ptr<BilinearForm> bf, py::kwargs kwargs)
+    .def(py::init([pre_local](OptPtr<BilinearForm> bf, py::kwargs kwargs)
     {
       auto flags = CreateFlagsFromKwArgs(kwargs, pre_local);
       return make_shared<LocalPreconditioner>(bf, flags, "local");
@@ -3681,7 +4189,7 @@ integrator : ngsolve.fem.LFI
     (m,"DirectPreconditioner", DirectPreconditioner::GetDocu().GetPythonDocString().c_str());
   
   pre_direct
-    .def(py::init([pre_direct](shared_ptr<BilinearForm> bf, py::kwargs kwargs)
+    .def(py::init([pre_direct](OptPtr<BilinearForm> bf, py::kwargs kwargs)
     {
       auto flags = CreateFlagsFromKwArgs(kwargs, pre_direct);
       return make_shared<DirectPreconditioner>(bf, flags, "local");
@@ -3696,13 +4204,12 @@ integrator : ngsolve.fem.LFI
   auto pre_bddc = py::class_<BASE_BDDCPreconditioner, shared_ptr<BASE_BDDCPreconditioner>, Preconditioner>
     (m,"BDDCPreconditioner", BASE_BDDCPreconditioner::GetDocu().GetPythonDocString().c_str());
   pre_bddc
-    .def(py::init([pre_bddc](shared_ptr<BilinearForm> bf, py::kwargs kwargs)->shared_ptr<BASE_BDDCPreconditioner>
+    .def(py::init([pre_bddc](OptPtr<BilinearForm> bf, py::kwargs kwargs)->shared_ptr<BASE_BDDCPreconditioner>
     {
       auto flags = CreateFlagsFromKwArgs(kwargs, pre_bddc);
-      if (bf && bf->GetFESpace()->IsComplex())
-        return make_shared<BDDCPreconditioner<Complex>> (bf, flags, "bddc");
-      else
-        return make_shared<BDDCPreconditioner<double>> (bf, flags, "bddc");
+      // scalar types chosen from the form, as for Preconditioner(bf, "bddc")
+      auto pre = GetPreconditionerClasses().GetPreconditioner("bddc")->creatorbf(bf, flags, "bddc");
+      return dynamic_pointer_cast<BASE_BDDCPreconditioner>(pre);
     }), py::arg("bf")=nullptr)
     .def_static("__flags_doc__", []()
     {
@@ -3714,19 +4221,21 @@ integrator : ngsolve.fem.LFI
 
   py::class_<BDDCPreconditioner<double>, shared_ptr<BDDCPreconditioner<double>>, BASE_BDDCPreconditioner>(m,"BDDCPreconditioner_double");
   py::class_<BDDCPreconditioner<Complex>, shared_ptr<BDDCPreconditioner<Complex>>, BASE_BDDCPreconditioner>(m,"BDDCPreconditioner_complex");  
+  py::class_<BDDCPreconditioner<double,Complex>, shared_ptr<BDDCPreconditioner<double,Complex>>, BASE_BDDCPreconditioner>(m,"BDDCPreconditioner_realcomplex");
 
   
   
   auto prec_multigrid = py::class_<MGPreconditioner, shared_ptr<MGPreconditioner>, Preconditioner>
     (m,"MultiGridPreconditioner");
   prec_multigrid
-    .def(py::init([prec_multigrid](shared_ptr<BilinearForm> bfa, const string& name, optional<shared_ptr<BaseMatrix>> lo_precond, py::kwargs kwargs)
+    .def(py::init([prec_multigrid](OptPtr<BilinearForm> bfa, const string& name, optional<shared_ptr<BaseMatrix>> lo_precond, py::kwargs kwargs)
                   {
                     auto flags = CreateFlagsFromKwArgs(kwargs, prec_multigrid);
                     auto mgpre = make_shared<MGPreconditioner>(bfa,flags, name);
                     if(lo_precond.has_value())
                       mgpre->SetCoarsePreconditioner(lo_precond.value());
-                    if (bfa && bfa->GetNLevels() > 0)
+                    // only if the form is assembled on the current mesh level
+                    if (bfa && bfa->GetNLevels() > 0 && bfa->GetNLevels() == bfa->GetMeshAccess()->GetNLevels())
                       mgpre->Update();
                     return mgpre;
                   }), py::arg("bf")=nullptr, "name"_a = "multigrid", "lo_preconditioner"_a = nullopt)
@@ -3751,11 +4260,11 @@ integrator : ngsolve.fem.LFI
 
   py::class_<H1AMG_Preconditioner<double>, shared_ptr<H1AMG_Preconditioner<double>>, Preconditioner>
     (m, "H1AMG")
-    .def(py::init([](shared_ptr<BilinearForm> bf, py::kwargs kwargs)
+    .def(py::init([](OptPtr<BilinearForm> bf, py::kwargs kwargs)
     {
       auto flags = CreateFlagsFromKwArgs(kwargs);
       return make_shared<H1AMG_Preconditioner<double>>(bf, flags, "HCurlAMG");
-    }), py::arg("bf"))
+    }), py::arg("bf")=nullptr)
     .def_static("__flags_doc__", []()
     {
       py::dict flags_doc;
@@ -3803,7 +4312,7 @@ integrator : ngsolve.fem.LFI
                           py::object acreator)
       : Preconditioner(bfa, flags), creator(acreator)
     {
-      if (bfa->GetMatrixPtr())
+      if (bfa && bfa->GetMatrixPtr())
         Update();
     }
     void InitLevel (shared_ptr<BitArray> afreedofs) override
@@ -3824,6 +4333,7 @@ integrator : ngsolve.fem.LFI
     {
       // cout << "update pre" << endl;
       auto bfa = GetBilinearForm();
+      if (!bfa) ThrowPreconditionerNotReady();
       freedofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
       mat = bfa->GetMatrixPtr();
 
@@ -3834,26 +4344,31 @@ integrator : ngsolve.fem.LFI
 
     const BaseMatrix & GetAMatrix() const override
     {
+      if (!mat) ThrowPreconditionerNotReady();
       return *mat;
     }
 
     const BaseMatrix& GetMatrix() const override
     {
+      if (!premat) ThrowPreconditionerNotReady();
       return *premat;
     }
     
     shared_ptr<BaseMatrix> GetMatrixPtr() override
     {
+      if (!premat) ThrowPreconditionerNotReady();
       return premat;
     }
 
     void Mult (const BaseVector & x, BaseVector & y) const override
     {
+      if (!premat) ThrowPreconditionerNotReady();
       premat->Mult(x, y);
     }
 
     void MultAdd (double s, const BaseVector & x, BaseVector & y) const override
     {
+      if (!premat) ThrowPreconditionerNotReady();
       premat->MultAdd(s, x, y);
     }
   };
@@ -3900,6 +4415,8 @@ integrator : ngsolve.fem.LFI
         {
           static Timer t("Integrate CF"); RegionTimer reg(t);
           // static mutex addcomplex_mutex;
+          if (order < 0 || order > 1000)
+            throw Exception ("Integrate: order must be between 0 and 1000, got " + ToString(order));
 
           shared_ptr<MeshAccess> ma;
           if(auto is_region = get_if<Region>(&mesh_or_reg)) // ; is_region)
@@ -3919,6 +4436,8 @@ integrator : ngsolve.fem.LFI
           BitArray mask;
           if (definedon)
             {
+              if (definedon->Mesh() != ma)
+                throw Exception ("Integrate: definedon is a region of another mesh");
               vb = VorB(*definedon);
               mask = BitArray((*definedon).Mask());
             }
@@ -3931,12 +4450,7 @@ integrator : ngsolve.fem.LFI
           if((region_wise || element_wise) && dim != 1)
             throw Exception("region_wise and element_wise only implemented for 1 dimensional coefficientfunctions");
 
-          cf -> TraverseDAG
-            ([&] (CoefficientFunction & stepcf)
-             {
-               if (dynamic_cast<ProxyFunction*>(&stepcf))
-                 throw Exception("Cannot integrate ProxFunction!");
-             });
+          CheckContext (*cf, MakeCFContext (*ma, CFContext::EVALUATE, vb));
                    
           if (!cf->IsComplex())
             {
@@ -3946,7 +4460,7 @@ integrator : ngsolve.fem.LFI
               Vector<> element_sum(element_wise ? ma->GetNE(vb) : 0);
               region_sum = 0;
               element_sum = 0;
-              bool use_simd = true;
+              std::atomic<bool> use_simd { true };
               
               ma->IterateElements
                 (vb, lhp.GetLH(), [&] (Ngs_Element el, LocalHeap & lh)
@@ -3955,7 +4469,7 @@ integrator : ngsolve.fem.LFI
                    auto & trafo = ma->GetTrafo (el, lh);
                    FlatVector<> hsum(dim, lh);
                    hsum = 0.0;
-                   bool this_simd = use_simd;
+                   bool this_simd = use_simd.load(std::memory_order_relaxed);
                    
                    if (this_simd)
                      {
@@ -3976,7 +4490,7 @@ integrator : ngsolve.fem.LFI
                        catch (const ExceptionNOSIMD& e)
                          {
                            this_simd = false;
-                           use_simd = false;
+                           use_simd.store(false, std::memory_order_relaxed);
                            hsum = 0.0;
                          }
                      }
@@ -4044,7 +4558,7 @@ integrator : ngsolve.fem.LFI
               region_sum = 0;
               element_sum = 0;
               
-              bool use_simd = true;
+              std::atomic<bool> use_simd { true };
               
               ma->IterateElements
                 (vb, lhp.GetLH(), [&] (Ngs_Element el, LocalHeap & lh)
@@ -4054,7 +4568,7 @@ integrator : ngsolve.fem.LFI
                    FlatVector<Complex> hsum(dim, lh);
                    hsum = 0.0;
                    
-                   bool this_simd = use_simd;
+                   bool this_simd = use_simd.load(std::memory_order_relaxed);
                    
                    if (this_simd)
                      {
@@ -4075,7 +4589,7 @@ integrator : ngsolve.fem.LFI
                        catch (const ExceptionNOSIMD& e)
                          {
                            this_simd = false;
-                           use_simd = false;
+                           use_simd.store(false, std::memory_order_relaxed);
                            hsum = 0.0;
                          }
                      }
@@ -4230,8 +4744,9 @@ element_wise: bool = False
              bool skeleton, optional<variant<Region, py::list>> definedon,
              IntegrationRule ir, int bonus_intorder, shared_ptr<BitArray> definedonelem,
              bool simd_evaluate, VorB element_vb,
-             shared_ptr<GridFunction> deformation) 
+             OptPtr<GridFunction> deformation) 
            {
+             PyCheckBonusOrder (bonus_intorder);
              if(definedon.has_value())
                if(auto defregion = get_if<Region>(&*definedon); defregion)
                  vb = VorB(*defregion);
@@ -4329,8 +4844,9 @@ deformation : ngsolve.comp.GridFunction
              bool skeleton, optional<variant<Region, py::list>> definedon,
              IntegrationRule ir, int bonus_intorder, shared_ptr<BitArray> definedonelem,
              bool simd_evaluate, VorB element_vb, bool geom_free,
-             shared_ptr<GridFunction> deformation)
+             OptPtr<GridFunction> deformation)
            {
+             PyCheckBonusOrder (bonus_intorder);
              if(definedon.has_value())
                if(auto defregion = get_if<Region>(&*definedon); defregion)
                  vb = VorB(*defregion);
@@ -4481,9 +4997,10 @@ deformation : ngsolve.comp.GridFunction
   m.def("SymbolicEnergy",
         [](spCF cf, VorB vb, py::object definedon, bool element_boundary,
            int bonus_intorder, py::object definedonelem, bool simd_evaluate,
-           VorB element_vb, shared_ptr<GridFunction> deformation)
+           VorB element_vb, OptPtr<GridFunction> deformation)
         -> shared_ptr<BilinearFormIntegrator>
            {
+             PyCheckBonusOrder (bonus_intorder);
              py::extract<Region> defon_region(definedon);
              if (defon_region.check())
                vb = VorB(defon_region());
@@ -4546,10 +5063,18 @@ deformation : ngsolve.comp.GridFunction
 )raw_string")
           );
 
-   m.def("KSpaceCoeffs", [](shared_ptr<GF> gf_tp,shared_ptr<GF> gf_k, double x, double y)
+   auto tpspace_of = [] (shared_ptr<FESpace> fes, const char * what)
+     {
+       auto tp = dynamic_pointer_cast<TPHighOrderFESpace>(fes);
+       if (!tp) throw Exception (string(what) + ": needs a TensorProductFESpace, got " + fes->GetClassName());
+       return tp;
+     };
+
+   m.def("KSpaceCoeffs", [tpspace_of](shared_ptr<GF> gf_tp,shared_ptr<GF> gf_k, double x, double y)
            {
-			 HeapReset hr(glh);
-             auto tpfes = dynamic_pointer_cast<TPHighOrderFESpace>(gf_tp->GetFESpace());
+             LocalHeap & glh = TLHeap();
+             HeapReset hr(glh);
+             auto tpfes = tpspace_of(gf_tp->GetFESpace(), "KSpaceCoeffs");
              IntegrationPoint ip;
              int elnr = tpfes->Spaces(0)[0]->GetMeshAccess()->FindElementOfPoint(Vec<2>(x,y),ip,false).Nr();
              int ndofx = tpfes->Spaces(0)[0]->GetFE(ElementId(VOL,elnr),glh).GetNDof();
@@ -4588,16 +5113,21 @@ deformation : ngsolve.comp.GridFunction
             py::arg("flags")=Flags()
            );
 
-   m.def("TensorProductIntegrate", [](shared_ptr<GF> gf_tp, py::list ax0, spCF coef) -> double
+   m.def("TensorProductIntegrate", [tpspace_of](shared_ptr<GF> gf_tp, std::vector<double> ax0, spCF coef) -> double
            {
              static Timer tall("comp.TensorProductIntegrate - single point"); RegionTimer rall(tall);
-             Array<double> x0_help = makeCArray<double> (ax0);
+             Array<double> x0_help(ax0.size());
+             for (size_t i = 0; i < ax0.size(); i++) x0_help[i] = ax0[i];
              LocalHeap lh(10000000,"TensorProductIntegrate");
-             shared_ptr<TPHighOrderFESpace> tpfes = dynamic_pointer_cast<TPHighOrderFESpace>(gf_tp->GetFESpace());
+             shared_ptr<TPHighOrderFESpace> tpfes = tpspace_of(gf_tp->GetFESpace(), "TensorProductIntegrate");
              const Array<shared_ptr<FESpace> > & spaces = tpfes->Spaces(0);
+             if (x0_help.Size() != size_t(spaces[0]->GetSpatialDimension()))
+               throw Exception ("TensorProductIntegrate: point must have " + ToString(spaces[0]->GetSpatialDimension()) + " coordinates");
              FlatVector<> x0(spaces[0]->GetSpatialDimension(),&x0_help[0]);
              IntegrationPoint ip;
              int elnr = spaces[0]->GetMeshAccess()->FindElementOfPoint(x0,ip,true).Nr();
+             if (elnr < 0)
+               throw Exception ("TensorProductIntegrate: point is outside the mesh");
              auto & felx = spaces[0]->GetFE(ElementId(elnr),lh);
              FlatVector<> shapex(felx.GetNDof(),lh);
              dynamic_cast<const BaseScalarFiniteElement &>(felx).CalcShape(ip,shapex);
@@ -4634,13 +5164,13 @@ deformation : ngsolve.comp.GridFunction
              return return_val;
            },
         py::call_guard<py::gil_scoped_release>());
-   m.def("TensorProductIntegrate",[](shared_ptr<GF> gf_tp, shared_ptr<GF> gf_x, spCF coef)
+   m.def("TensorProductIntegrate",[tpspace_of](shared_ptr<GF> gf_tp, shared_ptr<GF> gf_x, OptPtr<CoefficientFunction> coef)
            {
              static Timer tall("comp.TensorProductIntegrate - total domain integral"); RegionTimer rall(tall);
              BaseVector & vec_in = gf_tp->GetVector();
              BaseVector & vec_out = gf_x->GetVector();
              LocalHeap clh(100000000,"TensorProductIntegrate");
-             shared_ptr<TPHighOrderFESpace> tpfes = dynamic_pointer_cast<TPHighOrderFESpace>(gf_tp->GetFESpace());
+             shared_ptr<TPHighOrderFESpace> tpfes = tpspace_of(gf_tp->GetFESpace(), "TensorProductIntegrate");
              const Array<shared_ptr<FESpace> > & spaces = tpfes->Spaces(0);
              int ndofxspace = spaces[0]->GetNDof();
              auto & meshy = spaces[1]->GetMeshAccess();
@@ -4746,31 +5276,33 @@ deformation : ngsolve.comp.GridFunction
         py::call_guard<py::gil_scoped_release>()
    );
 
-   m.def("ProlongateCoefficientFunction", [](spCF cf_x, int prolongateto, shared_ptr<FESpace> tpfes) -> shared_ptr<CoefficientFunction>
+   m.def("ProlongateCoefficientFunction", [tpspace_of](spCF cf_x, int prolongateto, shared_ptr<FESpace> tpfes) -> shared_ptr<CoefficientFunction>
            {
-             int dimx = dynamic_pointer_cast<TPHighOrderFESpace>(tpfes)->Spaces(0)[0]->GetMeshAccess()->GetDimension();
-             int dimy = dynamic_pointer_cast<TPHighOrderFESpace>(tpfes)->Spaces(0)[1]->GetMeshAccess()->GetDimension();
+             auto tp = tpspace_of(tpfes, "ProlongateCoefficientFunction");
+             int dimx = tp->Spaces(0)[0]->GetMeshAccess()->GetDimension();
+             int dimy = tp->Spaces(0)[1]->GetMeshAccess()->GetDimension();
              auto pcf = make_shared<ProlongateCoefficientFunction>(cf_x,prolongateto,cf_x->Dimension(),dimx,dimy,false);
              pcf->SetDimension(pcf->Dimension());
              return pcf;
            },
         py::call_guard<py::gil_scoped_release>());
-   m.def("Prolongate", [](shared_ptr<GF> gf_x, shared_ptr<GF> gf_tp )
+   m.def("Prolongate", [tpspace_of](shared_ptr<GF> gf_x, shared_ptr<GF> gf_tp )
             {
               static Timer tall("comp.Prolongate"); RegionTimer rall(tall);
-              shared_ptr<TPHighOrderFESpace> tpfes = dynamic_pointer_cast<TPHighOrderFESpace>(gf_tp->GetFESpace());
+              shared_ptr<TPHighOrderFESpace> tpfes = tpspace_of(gf_tp->GetFESpace(), "Prolongate");
               LocalHeap lh(100000,"ProlongateFromXSpace");
               if(gf_x->GetFESpace() == tpfes->Space(-1) )
                 tpfes->ProlongateFromXSpace(gf_x,gf_tp,lh);
               else
-                cout << "GridFunction gf_x is not defined on first space"<<endl;
+                throw Exception ("Prolongate: gf_x must be defined on the first space of the TensorProductFESpace");
             },
          py::call_guard<py::gil_scoped_release>());
    m.def("Transfer2StdMesh", [](const shared_ptr<GF> gfutp,
                                 shared_ptr<GF> gfustd)
             {
               static Timer tall("comp.Transfer2StdMesh"); RegionTimer rall(tall);
-              Transfer2StdMesh(gfutp.get(),gfustd.get(),glh);
+              PyLH lh;
+              Transfer2StdMesh(gfutp.get(),gfustd.get(),lh);
               return;
              },
              py::arg("gftp"),
@@ -4792,6 +5324,10 @@ deformation : ngsolve.comp.GridFunction
                       bool same_type_subdivision)
          -> shared_ptr<BaseVTKOutput>
          {
+           if (subdivision < 0 || subdivision > 10)
+             throw py::value_error("subdivision must be in [0, 10]");
+           if (only_element >= 0)
+             PyCheckIndex (only_element, ma->GetNE(), "only_element");
            Array<shared_ptr<CoefficientFunction> > coefs
              = makeCArray<shared_ptr<CoefficientFunction>> (coefs_list);
            Array<string > names
@@ -4942,6 +5478,7 @@ drawelems: BitArray
          {
            if (!fes)
              throw Exception("In Interpolate: invalid space");
+           PyCheckBonusOrder (bonus_intorder);
            return InterpolateCF(cf, fes, bonus_intorder, opname);
          }, py::arg("cf"), py::arg("space"), py::arg("bonus_intorder")=0,
          py::arg("operator")=py::none(),
@@ -4953,7 +5490,7 @@ Interpolation is done on the fly for each element, no global GridFunction is all
     
    
    m.def("ConvertOperator", [&](shared_ptr<FESpace> spacea, shared_ptr<FESpace> spaceb,
-				shared_ptr<ProxyFunction> trial_proxy, shared_ptr<CoefficientFunction> trial_cf,
+				OptPtr<ProxyFunction> trial_proxy, OptPtr<CoefficientFunction> trial_cf,
 				optional<Region> definedon, VorB vb, shared_ptr<BitArray> range_dofs, bool localop, bool parmat, bool use_simd,
 				int bonus_io_ab, int bonus_io_bb, bool geom_free) -> shared_ptr<BaseMatrix> {
 
@@ -4964,19 +5501,13 @@ Interpolation is done on the fly for each element, no global GridFunction is all
 	   }
 
 	   shared_ptr<BaseMatrix> op;
+	   PyLH plh;
+	   LocalHeap & glh = plh;
 
 	   if (trial_proxy != nullptr) {
 	     if ( !trial_proxy->IsTrialFunction() )
 	       { throw Exception("Need a trial-proxy, but got a test-proxy!"); }
-	     shared_ptr<DifferentialOperator> eval;
-	     if ( vb == VOL )
-	       { eval = trial_proxy->Evaluator(); }
-	     else if ( vb == BND )
-	       { eval = trial_proxy->TraceEvaluator(); }
-	     else if ( vb == BBND )
-	       { eval = trial_proxy->TTraceEvaluator(); }
-	     else
-	       { throw Exception("ProxyFunction has no BBBND evaluator!"); }
+	     auto eval = trial_proxy->TracedEvaluator(vb);
 	     if ( eval == nullptr )
 	       { throw Exception(string("trial-proxy has no evaluator vor vb = ") + to_string(vb) + string("!")); }
 	     op = ConvertOperator(spacea, spaceb, vb, glh, eval, trial_cf, reg, range_dofs, localop, parmat, use_simd, bonus_io_ab, bonus_io_bb, geom_free);
@@ -5063,7 +5594,10 @@ operations of it are used!
           "form"_a, "deformed"_a = false)
      .def("AddIntegrator", &ContactBoundary::AddIntegrator,
           "form"_a, "deformed"_a = false)
-     .def("Update", &ContactBoundary::Update,
+     .def("Update", [](ContactBoundary & self, OptPtr<GridFunction> gf, OptPtr<BilinearForm> bf,
+                       int intorder, double h, bool both_sides, bool keep_pairs,
+                       OptPtr<ContactBoundary> other_cb, string quadrature)
+          { self.Update(gf, bf, intorder, h, both_sides, keep_pairs, other_cb, quadrature); },
           py::arg("gf") = nullptr, py::arg("bf") = nullptr,
           py::arg("intorder") = 4, py::arg("maxdist") = 0.,
           py::arg("both_sides")=false,
@@ -5115,7 +5649,7 @@ secondary facets against each master element and puts a Gauss rule of order
 
    py::class_<ContactIntegrator2, shared_ptr<ContactIntegrator2>, SpecialElementGroup> (m, "ContactIntegrator")
      .def(py::init([](std::variant<Region,string> primary, std::variant<Region,string> secondary,
-                      shared_ptr<GridFunction> deformation, std::optional<int> intorder,
+                      OptPtr<GridFunction> deformation, std::optional<int> intorder,
                       double maxdist, bool both_sides, string quadrature,
                       bool volume, bool element_boundary, bool draw_pairs) {
        auto ci = make_shared<ContactIntegrator2>(primary, secondary, deformation,
@@ -5172,15 +5706,10 @@ AssembleLinearization, Apply and Energy keep the pairs.
         return py::bytes(webgui::ToArchive(make_shared<webgui::WebguiArchiveData>(ma, cf), binary));
   });
 
-  m.def("FromArchiveMesh", [](string data, bool binary){
-        return webgui::FromArchive<netgen::Mesh>(data, binary);
-  });
+  // FromArchiveMesh/FESpace removed: unvalidated input, no users
   m.def("FromArchiveCF", [](string  data, bool binary){
         return webgui::FromArchive<CoefficientFunction>(data, binary);
-  });
-  m.def("FromArchiveFESpace", [](string data, bool binary){
-        return webgui::FromArchive<FESpace>(data, binary);
-  });
+  }, "for testing ToArchive only: data must come from ToArchive, other input may crash");
 
   /////////////////////////////////////////////////////////////////////////////////////
 

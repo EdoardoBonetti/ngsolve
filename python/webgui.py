@@ -295,6 +295,14 @@ def BuildRenderData(mesh, func, order=2, draw_surf=True, draw_vol=True, intpoint
     d['order3d'] = order3d
 
     d['draw_vol'] = func and mesh.dim==3 and draw_vol and mesh.ne>0
+    if d['draw_vol']:
+        # no volume data where the function is not defined (e.g. surface spaces)
+        volreg = regions[ngs.VOL]
+        if not isinstance(volreg, ngs.comp.Region):
+            volreg = mesh.Materials(".*")
+        volreg = ngs.comp.DefinedOnRegion(func, volreg)
+        regions = { **regions, ngs.VOL : volreg }
+        d['draw_vol'] = any(volreg.Mask())
     d['draw_surf'] = func and draw_surf
 
     d['objects'] = []
@@ -352,6 +360,28 @@ def BuildRenderData(mesh, func, order=2, draw_surf=True, draw_vol=True, intpoint
     cf_wire = ngs.CF((xyz, *[0.0]*(cf.dim-3)) )
     cf_edge = ngs.CF((xyz, 0.0))
     cf_surf = cf if draw_surf else cf_wire
+
+    def eval_surf(func, pts):
+        try:
+            return func(pts)
+        except Exception:
+            if mesh.dim != 3:
+                raise
+            # volume functions without trace (e.g. L2) are evaluated from the volume side
+            return ngs.BoundaryFromVolumeCF(func)(pts)
+
+    def eval_edge(func, pts):
+        try:
+            return func(pts)
+        except Exception:
+            pass
+        # deformation without trace on the edges (e.g. L2)
+        if mesh.dim == 2:
+            try:
+                return ngs.BoundaryFromVolumeCF(func)(pts)
+            except Exception:
+                pass
+        return ngs.CF((ngs.x, ngs.y, ngs.z, 0.0))(pts)
     
     d['show_wireframe'] = order2d>0
     d['show_mesh'] = order2d>0
@@ -395,7 +425,7 @@ def BuildRenderData(mesh, func, order=2, draw_surf=True, draw_vol=True, intpoint
         timer2map.Start()
         pts = mesh.MapToAllElements({ngs.ET.TRIG: ir_trig, ngs.ET.QUAD: ir_quad}, reg)
         timer2map.Stop()
-        pmat = cf_surf(pts)
+        pmat = eval_surf(cf_surf, pts)
         
         pmima = updatePMinMax(pmat)
 
@@ -431,7 +461,7 @@ def BuildRenderData(mesh, func, order=2, draw_surf=True, draw_vol=True, intpoint
         vb = [ngs.VOL, ngs.BND, ngs.BBND][mesh.dim-1]
         reg = regions[vb]
         pts = mesh.MapToAllElements(ir_seg, reg)
-        pmat = cf_edge(pts)
+        pmat = eval_edge(cf_edge, pts)
         pmima = updatePMinMax(pmat)
         pmat = pmat.reshape(-1, og+1, 4)
         edge_data = np.tensordot(iBvals.NumPy(), pmat, axes=(1,1))
@@ -475,7 +505,7 @@ def BuildRenderData(mesh, func, order=2, draw_surf=True, draw_vol=True, intpoint
         else:
             pts = mesh.MapToAllElements(get_intrules(2, order), reg)
 
-        pmat = ngs.CoefficientFunction( cf_surf ) (pts)
+        pmat = eval_surf(ngs.CoefficientFunction( cf_surf ), pts)
 
         
         n_points_per_trig = len(get_intrules(2, order2d)[ngs.ET.TRIG])

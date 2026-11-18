@@ -6,6 +6,7 @@
 
 #include "../ngstd/python_ngstd.hpp"
 #include "meshaccess.hpp"
+#include "python_comp.hpp"
 #include "gridfunction.hpp"
 #include "pmltrafo.hpp"
 using namespace ngcomp;
@@ -80,6 +81,13 @@ inline auto Nr2VolElement(size_t nr) {  return ElementId(VOL,nr); };
 
 void ExportPml(py::module &m);
 
+// MeshAccess construction writes netgen's global mesh pointer
+static std::mutex & NetgenGlobalMeshMutex()
+{
+  static std::mutex m;
+  return m;
+}
+
 void ExportNgcompMesh (py::module &m)
 {
   py::module pml = m.def_submodule("pml", "module for perfectly matched layers");
@@ -96,13 +104,52 @@ void ExportNgcompMesh (py::module &m)
     .def("__call__", [](VorB vb, string name) { return RegionDescriptor{vb, name}; })
     ;
 
+  // as flag values they go to the C++ constructors unchanged
+  RegisterPyArchiveCaster<RegionDescriptor>();
+  RegisterPyArchiveCaster<MixedRegionDescriptor>();
   py::class_<RegionDescriptor> (m, "RegionDescriptor")
+    .def(py::pickle([](const RegionDescriptor & rd) { return py::make_tuple(rd.vb, rd.name); },
+                    [](py::tuple state) { return RegionDescriptor { py::cast<VorB>(state[0]), py::cast<string>(state[1]) }; }))
     .def(~py::self)
     .def(py::self+py::self)    
+    .def("__or__", [](const RegionDescriptor & a, const RegionDescriptor & b) -> py::object
+         {
+           if (a.vb == b.vb)
+             return py::cast(a + b);
+           return py::cast(MixedRegionDescriptor(a) | MixedRegionDescriptor(b));
+         }, py::is_operator(), py::arg("other").noconvert(),
+         "union: a RegionDescriptor for the same VorB, a MixedRegionDescriptor otherwise")
+    .def("__or__", [](const RegionDescriptor & a, const MixedRegionDescriptor & b)
+         { return MixedRegionDescriptor(a) | b; }, py::is_operator(), py::arg("other").noconvert())
     .def("__repr__", &ToString<RegionDescriptor>)
     .def_property_readonly("vb", [](RegionDescriptor&rd) { return rd.vb; })
     .def_property_readonly("name", [](RegionDescriptor&rd) { return rd.name; })
     ;
+
+  py::class_<MixedRegionDescriptor> (m, "MixedRegionDescriptor", docu_string(R"raw_string(
+Name patterns for regions of several codimensions, without a mesh:
+BND("bot") | BBBND("pin"). A mesh turns it into a MixedRegion: mesh[descriptor].
+)raw_string"))
+    .def(py::init<const RegionDescriptor&>(), py::arg("descriptor"))
+    .def(py::pickle([](const MixedRegionDescriptor & rd)
+                    { return py::make_tuple(rd.names[0], rd.names[1], rd.names[2], rd.names[3]); },
+                    [](py::tuple state)
+                    {
+                      MixedRegionDescriptor rd;
+                      for (int i = 0; i < 4; i++)
+                        rd.names[i] = py::cast<optional<string>>(state[i]);
+                      return rd;
+                    }))
+    .def("__or__", [](const MixedRegionDescriptor & a, const MixedRegionDescriptor & b) { return a | b; },
+         py::is_operator())
+    .def("__getitem__", [](const MixedRegionDescriptor & self, VorB vb) -> optional<RegionDescriptor>
+         {
+           if (!self.names[vb]) return nullopt;
+           return RegionDescriptor { vb, *self.names[vb] };
+         }, "RegionDescriptor of the given VorB, None if there is none")
+    .def("__repr__", &ToString<MixedRegionDescriptor>)
+    ;
+  py::implicitly_convertible <RegionDescriptor, MixedRegionDescriptor> ();
 
   
   py::class_<ElementId> (m, "ElementId", 
@@ -187,6 +234,14 @@ nr : int
     MeshNode operator++ () { return MeshNode(NodeId::operator++(), ma); }
     MeshNode operator+ (size_t i) { return MeshNode(NodeId::operator+(i), ma); }
   };
+
+  // node ranges refer to the mesh, keep it alive
+  static auto NodeRangeKeepingMesh = [] (shared_ptr<MeshAccess> mesh, T_Range<MeshNode> r)
+    {
+      py::object pr = py::cast(r);
+      py::detail::keep_alive_impl (pr, py::cast(mesh));
+      return pr;
+    };
 
   py::class_<MeshNode, NodeId> (m, "MeshNode", "a node within a mesh")
     .def_property_readonly("vertices", [](MeshNode & node) -> py::tuple
@@ -326,8 +381,8 @@ nr : int
     .def("__iter__", [] (ngstd::T_Range<MeshNode> & r)
          { return py::make_iterator(r.begin(), r.end()); },
          py::keep_alive<0,1>())
-    .def("__getitem__", [](ngstd::T_Range<MeshNode> & r, size_t i)
-         { return r.First()+i; })
+    .def("__getitem__", [](ngstd::T_Range<MeshNode> & r, py::ssize_t i)
+         { return r.First()+PyWrapIndex(i, r.Size()); }, py::keep_alive<0,1>())
     ;
 
 
@@ -400,7 +455,11 @@ nr : int
   RegisterPyArchiveCaster<Region>();
   auto cls_region = py::class_<Region> (m, "Region", "a subset of volume or boundary elements")
     .def(py::init<shared_ptr<MeshAccess>,VorB,string>(), py::arg("mesh"), py::arg("vb"), py::arg("name"))
-    .def(py::init<shared_ptr<MeshAccess>,VorB,BitArray>(), py::arg("mesh"), py::arg("vb"), py::arg("mask"))
+    .def(py::init([](shared_ptr<MeshAccess> ma, VorB vb, BitArray mask)
+                  {
+                    PyCheckSize (mask.Size(), ma->GetNRegions(vb), "mask size");
+                    return Region(ma, vb, mask);
+                  }), py::arg("mesh"), py::arg("vb"), py::arg("mask"))
     .def("Mask",[](Region & reg) { return reg.MaskPtr(); }, "BitArray mask of the region")
     .def("VB", [](Region & reg) { return VorB(reg); }, "VorB of the region")
     .def(NGSPickle<Region>())
@@ -425,7 +484,7 @@ nr : int
     }, py::keep_alive<0,1>())
     .def_property_readonly("mesh", &Region::Mesh)
     .def("__hash__", &Region::Hash)
-    .def("__eq__", &Region::operator==)
+    .def("__eq__", &Region::operator==, py::is_operator())
     .def(py::self + py::self)
     .def(py::self + string())
     .def(py::self - py::self)
@@ -459,9 +518,82 @@ nr : int
                     else
                       throw Exception("VorB not implemented!");
                     return MeshPoint { ip(0), ip(1), ip(2), reg->Mesh().get(), reg->VB(), elnr };
-                  }, py::arg("x"), py::arg("y")=0., py::arg("z")=0.);
+                  }, py::arg("x"), py::arg("y")=0., py::arg("z")=0., py::keep_alive<0,1>());
 
   py::implicitly_convertible <Region, BitArray> ();
+
+  RegisterPyArchiveCaster<MixedRegion>();
+  py::class_<MixedRegion> (m, "MixedRegion", docu_string(R"raw_string(
+Selection of regions of all codimensions (VOL, BND, BBND, BBBND), one mask per VorB.
+Holds exactly the listed regions; Closure() adds the incident lower-dimensional ones.
+Created by combining Regions with |, e.g. mesh.Boundaries("left") | mesh.BBBoundaries("pin").
+)raw_string"))
+    .def(py::init([](shared_ptr<MeshAccess> ma, optional<string> vol, optional<string> bnd,
+                     optional<string> bbnd, optional<string> bbbnd)
+                  {
+                    MixedRegion res(ma);
+                    optional<string> patterns[4] = { vol, bnd, bbnd, bbbnd };
+                    for (int i = 0; i < 4; i++)
+                      if (patterns[i])
+                        res = res | MixedRegion(Region(ma, VorB(i), *patterns[i]));
+                    return res;
+                  }), py::arg("mesh"), py::arg("VOL")=nullopt, py::arg("BND")=nullopt,
+         py::arg("BBND")=nullopt, py::arg("BBBND")=nullopt,
+         "regex patterns per VorB, unset VorBs stay empty")
+    .def(py::init<const Region&>(), py::arg("region"))
+    .def("__getitem__", [](const MixedRegion & self, VorB vb) { return self[vb]; },
+         "Region of the given VorB")
+    .def("__or__", [](const MixedRegion & a, const MixedRegion & b) { return a | b; }, py::is_operator())
+    .def("__and__", [](const MixedRegion & a, const MixedRegion & b) { return a & b; }, py::is_operator())
+    .def("__sub__", [](const MixedRegion & a, const MixedRegion & b) { return a - b; }, py::is_operator())
+    .def("__invert__", [](const MixedRegion & a) { return ~a; })
+    // a Region is never equal to a MixedRegion (consistent with the hashes)
+    .def("__eq__", [](const MixedRegion & a, const MixedRegion & b) { return a == b; },
+         py::is_operator(), py::arg("other").noconvert())
+    .def("__hash__", &MixedRegion::Hash)
+    .def("Empty", &MixedRegion::Empty)
+    .def("Boundary", &MixedRegion::Boundary, "incident regions one VorB down")
+    .def("Closure", &MixedRegion::Closure, "this plus all incident lower-dimensional regions")
+    .def("Star", &MixedRegion::Star, "this plus all incident higher-dimensional regions")
+    .def("IsClosed", &MixedRegion::IsClosed)
+    .def("IndicatorCF", &MixedRegion::IndicatorCF,
+         "CoefficientFunction: 1 on elements of the selected regions of any VorB, 0 elsewhere")
+    .def_property_readonly("mesh", &MixedRegion::Mesh)
+    .def(NGSPickle<MixedRegion>())
+    .def("__repr__", [](const MixedRegion & self)
+         {
+           string s = "MixedRegion(";
+           bool first = true;
+           for (int i = 0; i < 4; i++)
+             {
+               auto & mask = self.Mask(VorB(i));
+               if (!mask.NumSet()) continue;
+               s += string(first ? "" : ", ") + ToString(VorB(i)) + ": [";
+               bool firstname = true;
+               for (auto j : Range(mask.Size()))
+                 if (mask[j])
+                   {
+                     s += string(firstname ? "" : ", ") + string(self.Mesh()->GetMaterial(VorB(i), j));
+                     firstname = false;
+                   }
+               s += "]";
+               first = false;
+             }
+           return s + ")";
+         })
+    ;
+  py::implicitly_convertible <Region, MixedRegion> ();
+
+  cls_region
+    .def("__or__", [](const Region & a, const Region & b) -> py::object
+         {
+           if (a.VB() == b.VB())
+             return py::cast(a + b);
+           return py::cast(MixedRegion(a) | MixedRegion(b));
+         }, py::is_operator(), py::arg("other").noconvert(),
+         "union: a Region for regions of the same VorB, a MixedRegion otherwise")
+    .def("__or__", [](const Region & a, const MixedRegion & b) { return MixedRegion(a) | b; },
+         py::is_operator(), py::arg("other").noconvert());
 
 
 /*
@@ -492,6 +624,7 @@ mesh (netgen.Mesh): a mesh generated from Netgen
   mesh_access
     .def(py::init([](shared_ptr<netgen::Mesh> ngmesh)
                   {
+                     std::lock_guard lock(NetgenGlobalMeshMutex());
                      auto mesh = make_shared<MeshAccess>(ngmesh);
                      mesh->GetNetgenMesh()->updateSignal.Connect( mesh.get(), [p=mesh.get()]
                          {
@@ -505,6 +638,7 @@ mesh (netgen.Mesh): a mesh generated from Netgen
 
     .def(py::init([](const string & filename, NgMPI_Comm comm)
                   {
+                    std::lock_guard lock(NetgenGlobalMeshMutex());
                     NGSOStream::SetGlobalActive (comm.Rank()==0);
                     auto mesh = make_shared<MeshAccess>(filename, comm);
                     mesh->GetNetgenMesh()->updateSignal.Connect( mesh.get(), [p=mesh.get()]
@@ -532,17 +666,25 @@ mesh (netgen.Mesh): a mesh generated from Netgen
     */
     
     .def("Elements", static_cast<ElementRange(MeshAccess::*)(VorB)const> (&MeshAccess::Elements),
-	 (py::arg("VOL_or_BND")=VOL),
+	 (py::arg("VOL_or_BND")=VOL), py::keep_alive<0,1>(),
          docu_string("Return an iterator over elements on VOL/BND"))
 
-    .def("__getitem__", static_cast<Ngs_Element(MeshAccess::*)(ElementId)const> (&MeshAccess::operator[]),
+    // keep_alive by hand: py::keep_alive on overloads breaks when an overload is rejected
+    .def("__getitem__", [](shared_ptr<MeshAccess> self, ElementId ei)
+         {
+           PyCheckId (*self, ei);
+           py::object res = py::cast((*self)[ei]);
+           py::detail::keep_alive_impl (res, py::cast(self));
+           return res;
+         },
          "Return Ngs_Element from given ElementId")
     
-    .def("__getitem__", [](MeshAccess & self, NodeId ni)
+    .def("__getitem__", [](shared_ptr<MeshAccess> self, NodeId ni)
          {
-           if (ni.GetNr() >= self.GetNNodes(ni.GetType()))
-             throw py::index_error("illegal node number");
-           return MeshNode(ni, self);
+           PyCheckId (*self, ni);
+           py::object res = py::cast(MeshNode(ni, *self));
+           py::detail::keep_alive_impl (res, py::cast(self));
+           return res;
          },
          "Return MeshNode from given NodeId")
 
@@ -561,27 +703,27 @@ mesh (netgen.Mesh): a mesh generated from Netgen
     
     .def_property_readonly ("vertices", [] (shared_ptr<MeshAccess> mesh)
           {
-            return T_Range<MeshNode> (MeshNode(NodeId(NT_VERTEX, 0), *mesh),
-                                      MeshNode(NodeId(NT_VERTEX, mesh->GetNNodes(NT_VERTEX)), *mesh));
+            return NodeRangeKeepingMesh (mesh, T_Range<MeshNode> (MeshNode(NodeId(NT_VERTEX, 0), *mesh),
+                                      MeshNode(NodeId(NT_VERTEX, mesh->GetNNodes(NT_VERTEX)), *mesh)));
           }, "iterable of mesh vertices")
     
     .def_property_readonly ("edges", [] (shared_ptr<MeshAccess> mesh)
           {
-            return T_Range<MeshNode> (MeshNode(NodeId(NT_EDGE, 0), *mesh),
-                                      MeshNode(NodeId(NT_EDGE, mesh->GetNNodes(NT_EDGE)), *mesh));
+            return NodeRangeKeepingMesh (mesh, T_Range<MeshNode> (MeshNode(NodeId(NT_EDGE, 0), *mesh),
+                                      MeshNode(NodeId(NT_EDGE, mesh->GetNNodes(NT_EDGE)), *mesh)));
           }, "iterable of mesh edges")
     
     .def_property_readonly ("faces", [] (shared_ptr<MeshAccess> mesh)
           {
-            return T_Range<MeshNode> (MeshNode(NodeId(NT_FACE, 0), *mesh),
-                                      MeshNode(NodeId(NT_FACE, mesh->GetNNodes(NT_FACE)), *mesh));
+            return NodeRangeKeepingMesh (mesh, T_Range<MeshNode> (MeshNode(NodeId(NT_FACE, 0), *mesh),
+                                      MeshNode(NodeId(NT_FACE, mesh->GetNNodes(NT_FACE)), *mesh)));
           }, "iterable of mesh faces")
 
     .def_property_readonly ("facets", [] (shared_ptr<MeshAccess> mesh)
           {
             auto nt = StdNodeType(NT_FACET, mesh->GetDimension());
-            return T_Range<MeshNode> (MeshNode(NodeId(nt, 0), *mesh),
-                                      MeshNode(NodeId(nt, mesh->GetNNodes(nt)), *mesh));
+            return NodeRangeKeepingMesh (mesh, T_Range<MeshNode> (MeshNode(NodeId(nt, 0), *mesh),
+                                      MeshNode(NodeId(nt, mesh->GetNNodes(nt)), *mesh)));
           }, "iterable of mesh facets")
 
     .def ("AdjMatrix", &MeshAccess::GetElementAdjacency,
@@ -593,7 +735,7 @@ mesh (netgen.Mesh): a mesh generated from Netgen
          {
            return T_Range<MeshNode> (MeshNode(NodeId(type, 0), *mesh),
                                      MeshNode(NodeId(type, mesh->GetNNodes(type)),*mesh));
-         }, py::arg("node_type"), "iterable of mesh nodes of type node_type")
+         }, py::arg("node_type"), py::keep_alive<0,1>(), "iterable of mesh nodes of type node_type")
 
     /*
     .def ("GetTrafo", 
@@ -616,8 +758,9 @@ mesh (netgen.Mesh): a mesh generated from Netgen
     
     .def ("GetTrafo",
           [](MeshAccess & ma, ElementId id)
-          { return &ma.GetTrafo(id, global_alloc); }, py::arg("eid"),
-          py::return_value_policy::take_ownership, "returns element transformation of given element id")
+          { PyCheckId (ma, id);
+            return &ma.GetTrafo(id, global_alloc); }, py::arg("eid"),
+          py::return_value_policy::take_ownership, py::keep_alive<0,1>(), "returns element transformation of given element id")
 
     .def("SetDeformation", 
 	 [](MeshAccess & ma, shared_ptr<GridFunction> gf)
@@ -628,14 +771,17 @@ mesh (netgen.Mesh): a mesh generated from Netgen
 
     .def_property("deformation", 
                   &MeshAccess::GetDeformation,
-                  &MeshAccess::SetDeformation, "mesh deformation")
+                  [](MeshAccess & ma, OptPtr<GridFunction> gf) { ma.SetDeformation(gf); },
+                  "mesh deformation (None removes it)")
 
     .def("SetPML", 
 	 [](MeshAccess & ma,  shared_ptr<PML> apml, py::object definedon)
           {
             if (py::extract<int>(definedon).check())
               {
-                ma.SetPML(apml, py::extract<int>(definedon)()-1);
+                int dom = py::extract<int>(definedon)();
+                PyCheckIndex (dom-1, ma.GetNDomains(), "domain number - 1");
+                ma.SetPML(apml, dom-1);
               }
 
             if (py::isinstance<py::str>(definedon))
@@ -653,7 +799,11 @@ mesh (netgen.Mesh): a mesh generated from Netgen
     .def("UnSetPML", [](MeshAccess & ma, py::object definedon)
           {
             if (py::extract<int>(definedon).check())
-                ma.UnSetPML(py::extract<int>(definedon)()-1);
+              {
+                int dom = py::extract<int>(definedon)();
+                PyCheckIndex (dom-1, ma.GetNDomains(), "domain number - 1");
+                ma.UnSetPML(dom-1);
+              }
 
             if (py::isinstance<py::str>(definedon))
               {
@@ -679,6 +829,7 @@ mesh (netgen.Mesh): a mesh generated from Netgen
         "Return list of pml transformations"
     )
     .def("GetPMLTrafo", [](MeshAccess & ma, int domnr) {
+        PyCheckIndex (domnr-1, ma.GetNDomains(), "domain number - 1");
         if (ma.GetPMLTrafos()[domnr-1])
      	  return ma.GetPMLTrafos()[domnr-1];
         else
@@ -709,6 +860,12 @@ mesh (netgen.Mesh): a mesh generated from Netgen
 	  },
          py::arg("vbn"),
 	 "Return mesh-region from RegionDescriptor object")
+    .def("__getitem__",
+	 [](const shared_ptr<MeshAccess> & ma, const MixedRegionDescriptor & rd) {
+            return MixedRegion(ma, rd);
+	  },
+         py::arg("descriptor"),
+	 "Return MixedRegion from a MixedRegionDescriptor, e.g. mesh[BND('bot') | BBBND('pin')]")
 
     
     .def("GetMaterials",
@@ -802,13 +959,20 @@ mesh (netgen.Mesh): a mesh generated from Netgen
 	 (py::arg("self"), py::arg("pattern")),
 	 "Return co dim 3 boundary mesh-region matching the given regex pattern")
 
+    .def("MixedRegion", [](py::object self, py::kwargs kwargs)
+         {
+           return py::module::import("ngsolve.comp").attr("MixedRegion")(self, **kwargs);
+         },
+         "MixedRegion from regex patterns per VorB: mesh.MixedRegion(VOL='a', BND='b|c', BBND=..., BBBND=...)")
+
     .def("RegionCF", [](MeshAccess& self, VorB vb,
                         py::dict py_svals,
-                        shared_ptr<CoefficientFunction> default_value)
+                        OptPtr<CoefficientFunction> default_value)
     {
       Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>> vals;
       for(auto val : py_svals)
         vals.Append(make_pair(py::cast<variant<string, Region>>(val.first),
+                              val.second.is_none() ? nullptr :
                               py::cast<shared_ptr<CoefficientFunction>>(val.second)));
       return self.RegionCF(vb, default_value, std::move(vals));
     }, py::arg("VorB"), py::arg("value"), py::arg("default") = nullptr,
@@ -817,17 +981,58 @@ First argument is VorB, defining the co-dimension,
 second argument is a dict from either region names or Region objects to
 CoefficientFunction (-values). Later given names/regions override earlier
 values. Optional last argument (default) is the value for not given regions.
+The value None leaves the region undefined, also if a default is given.
 >>> sigma = mesh.RegionCF(VOL, { "steel_.*" : 2e6 }, default=0)
 will create a CF being 2e6 on all domains starting with 'steel_' and 0 elsewhere.
+)delimiter")
+    .def("RegionCF", [](MeshAccess& self, py::dict py_values,
+                        OptPtr<CoefficientFunction> default_value)
+    {
+      Array<pair<Region, shared_ptr<CoefficientFunction>>> vals;
+      for(auto val : py_values)
+        {
+          auto cf = val.second.is_none() ? nullptr :
+            py::cast<shared_ptr<CoefficientFunction>>(val.second);
+          if (py::isinstance<Region>(val.first))
+            vals.Append(make_pair(py::cast<Region>(val.first), cf));
+          else if (py::isinstance<MixedRegion>(val.first) || py::isinstance<RegionDescriptor>(val.first)
+                   || py::isinstance<MixedRegionDescriptor>(val.first))
+            {
+              // one entry per VorB part
+              shared_ptr<MeshAccess> spm(&self, NOOP_Deleter);
+              auto mr = py::isinstance<MixedRegion>(val.first) ? py::cast<MixedRegion>(val.first)
+                : MixedRegion(spm, py::cast<MixedRegionDescriptor>(val.first));
+              for (auto vb : { VOL, BND, BBND, BBBND })
+                if (mr.Mask(vb).NumSet())
+                  vals.Append(make_pair(mr[vb], cf));
+            }
+          else
+            throw py::type_error("RegionCF without VorB needs Region or MixedRegion objects or region descriptors as keys, e.g. mesh.Materials('iron') or VOL('iron')");
+        }
+      if (!vals.Size())
+        throw Exception ("RegionCF: no region given (an empty MixedRegion does not select a co-dimension)");
+      return self.RegionCF(default_value, vals);
+    }, py::arg("values"), py::arg("default") = nullptr,
+         R"delimiter(Region wise CoefficientFunction on regions of different co-dimensions.
+The argument is a dict from Region or MixedRegion objects, or from region descriptors
+like VOL("plate") or BND("a") | BBND("b"), to CoefficientFunction (-values),
+a MixedRegion sets the value in its non-empty co-dimensions.
+Later given regions override earlier values. The optional argument default is
+the value for the other regions of those co-dimensions which have a given region.
+Where no value is given the CoefficientFunction is undefined, evaluation throws.
+The value None leaves the region undefined, also if a default is given.
+>>> sigma = mesh.RegionCF({ mesh.Materials("plate") : 5e6, mesh.Boundaries("casing") : 2e6 })
+will create a CF being 5e6 in the domain 'plate' and 2e6 on the boundary 'casing'.
 )delimiter")
 
     .def("MaterialCF", [](MeshAccess& self,
                           py::dict py_svals,
-                          shared_ptr<CoefficientFunction> default_value)
+                          OptPtr<CoefficientFunction> default_value)
     {
       Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>> vals;
       for(auto val : py_svals)
         vals.Append(make_pair(py::cast<variant<string, Region>>(val.first),
+                              val.second.is_none() ? nullptr :
                               py::cast<shared_ptr<CoefficientFunction>>(val.second)));
       return self.MaterialCF(default_value, std::move(vals));
     }, py::arg("values"), py::arg("default") = nullptr,
@@ -835,17 +1040,19 @@ will create a CF being 2e6 on all domains starting with 'steel_' and 0 elsewhere
 First argument is a dict from either material names or Region objects to
 CoefficientFunction (-values). Later given names/regions override earlier
 values. Optional last argument (default) is the value for not given materials.
+The value None leaves the region undefined, also if a default is given.
 >>> sigma = mesh.MaterialCF({ "steel_.*" : 2e6 }, default=0)
 will create a CF being 2e6 on all domains starting with 'steel_' and 0 elsewhere.
 )delimiter")
 
     .def("BoundaryCF", [](MeshAccess& self,
                           py::dict py_svals,
-                          shared_ptr<CoefficientFunction> default_value)
+                          OptPtr<CoefficientFunction> default_value)
     {
       Array<pair<variant<string, Region>, shared_ptr<CoefficientFunction>>> vals;
       for(auto val : py_svals)
         vals.Append(make_pair(py::cast<variant<string, Region>>(val.first),
+                              val.second.is_none() ? nullptr :
                               py::cast<shared_ptr<CoefficientFunction>>(val.second)));
       return self.BoundaryCF(default_value, std::move(vals));
     }, py::arg("values"), py::arg("default") = nullptr,
@@ -853,11 +1060,14 @@ will create a CF being 2e6 on all domains starting with 'steel_' and 0 elsewhere
 First argument is a dict from either boundary names or Region objects to
 CoefficientFunction (-values). Later given names/regions override earlier
 values. Optional last argument (default) is the value for not given boundaries.
+The value None leaves the region undefined, also if a default is given.
 >>> penalty = mesh.BoundaryCF({ "top" : 1e6 }, default=0)
 will create a CF being 1e6 on the top boundary and 0. elsewhere.
 )delimiter")
     .def("LocalHCF", [](MeshAccess& self) -> shared_ptr<CoefficientFunction>
             {
+              if (!self.GetNetgenMesh()->LocalHFunctionGenerated())
+                throw Exception ("LocalHCF: mesh has no local mesh-size function");
               return make_shared<LocalHCF>( self.GetNetgenMesh()->GetLocalH() );
             })
     .def("GeoParamCF", [](shared_ptr<MeshAccess> self) -> shared_ptr<CoefficientFunction>
@@ -906,23 +1116,33 @@ will create a CF being 1e6 on the top boundary and 0. elsewhere.
            ma.UpdateBuffers();
          })
     .def("_updateBuffers", &MeshAccess::UpdateBuffers, "Update NGSolve mesh information, needs to be called if Netgen mesh changes")
-    .def("SetRefinementFlag", &MeshAccess::SetRefinementFlag,
+    .def("SetRefinementFlag", [](MeshAccess & ma, ElementId ei, bool refine)
+         {
+           PyCheckId (ma, ei);
+           ma.SetRefinementFlag (ei, refine);
+         },
          py::arg("ei"), py::arg("refine"),
 	 "Set refinementflag for mesh-refinement")
 
     .def("SetRefinementFlags", [&](MeshAccess & ma, std::vector<bool> flags)
          {
+           PyCheckSize (flags.size(), ma.GetNE(VOL), "number of flags");
            for (ElementId ei : ma.Elements(VOL))
              ma.SetRefinementFlag (ei, flags[ei.Nr()]);
          }, py::arg("refine"),
 	 "Set refinementflags for mesh-refinement")
     
-    .def("GetParentElement", static_cast<ElementId(MeshAccess::*)(ElementId)const> (&MeshAccess::GetParentElement),
+    .def("GetParentElement", [](MeshAccess & ma, ElementId ei)
+         {
+           PyCheckId (ma, ei);
+           return ma.GetParentElement (ei);
+         },
          py::arg("ei"),
          "Return parent element id on refined mesh")
 
     .def("GetParentVertices", [](MeshAccess & ma, int vnum)
          {
+            PyCheckIndex (vnum, ma.GetNV(), "vertex number");
             auto parents = ma.GetParentNodes (vnum);
             return py::make_tuple(parents[0], parents[1]);
           },
@@ -931,6 +1151,9 @@ will create a CF being 1e6 on the top boundary and 0. elsewhere.
     
     .def("GetParentFaces", [](MeshAccess & ma, int fnum) -> py::tuple
          {
+           PyCheckIndex (fnum, ma.GetNFaces(), "face number");
+           if (!ma.GetNetgenMesh()->GetTopology().HasParentFaces())
+             throw Exception ("GetParentFaces: mesh has no parent faces (not refined)");
            auto [info,nrs] = ma.GetParentFaces (fnum);
            if (nrs[1] == -1)
              return py::make_tuple(nrs[0]);
@@ -945,17 +1168,27 @@ will create a CF being 1e6 on the top boundary and 0. elsewhere.
     .def("RefineFromTree", &MeshAccess::RefineFromTree,
          py::call_guard<py::gil_scoped_release>())
     
-    .def("GetHPElementLevel", &MeshAccess::GetHPElementLevel,
+    .def("GetHPElementLevel", [](MeshAccess & ma, ElementId ei)
+         {
+           PyCheckId (ma, ei);
+           return ma.GetHPElementLevel (ei);
+         },
          py::arg("ei"),
          "THIS FUNCTION IS WIP!\n Return HP-refinement level of element")
     .def("SetElementOrder",
          [](MeshAccess & ma, ElementId id, int order)
          {
+           PyCheckId (ma, id);
+           if (id.VB() != VOL || ma.GetDimension() < 2)
+             throw Exception ("SetElementOrder: only for VOL elements of 2D and 3D meshes");
            ma.SetElOrder(id.Nr(), order);
          }, py::arg("eid"), py::arg("order"), "For backward compatibility, not recommended to use")
     .def("SetElementOrders",
          [](MeshAccess & ma, ElementId id, tuple<int,int,int> orders)
          {
+           PyCheckId (ma, id);
+           if (id.VB() != VOL || ma.GetDimension() < 2)
+             throw Exception ("SetElementOrders: only for VOL elements of 2D and 3D meshes");
            ma.SetElOrders(id.Nr(), get<0>(orders), get<1>(orders), get<2>(orders));
          }, py::arg("eid"), py::arg("orders"), "Set anisotropic element order (expert only)")
     
@@ -1095,9 +1328,23 @@ will create a CF being 1e6 on the top boundary and 0. elsewhere.
           },
          py::arg("x") = 0.0, py::arg("y") = 0.0, py::arg("z") = 0.0,
          py::arg("VOL_or_BND") = VOL, py::arg("tol") = 1e-4,
+         py::keep_alive<0,1>(),   // mesh points refer to the mesh
 	 docu_string("Get a MappedIntegrationPoint in the point (x,y,z) on the matching volume (VorB=VOL, default) or surface (VorB=BND) element. BBND elements aren't supported"));
 
   
+    m.def("DefinedOnRegion",
+          [] (shared_ptr<CoefficientFunction> cf, const Region & region)
+          {
+            if (!cf) throw Exception("DefinedOnRegion: no function given");
+            return DefinedOnRegion (*cf, region);
+          }, py::arg("cf"), py::arg("region"),
+          docu_string(R"raw_string(The part of the region where the function is defined.
+
+A GridFunction is defined where its space is defined and has an operator for
+elements of that co-dimension (a function of a surface space is not defined on
+volume elements), a region-wise function where it has an entry, an expression
+where all its inputs are defined. One element per region index is asked.)raw_string"));
+
     m.def("BoundaryFromVolumeCF", 
           [] (shared_ptr<CoefficientFunction> vol_cf)
           { return MakeBoundaryFromVolumeCoefficientFunction(vol_cf); }, py::arg("vol_cf"),

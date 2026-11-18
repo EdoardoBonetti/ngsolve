@@ -4,6 +4,7 @@
 #include "gridfunction.hpp"
 #include <multigrid.hpp>
 #include <diagonalmatrix.hpp>  // Projector
+#include <scalarfe.hpp>
 
 
 using namespace ngcomp; 
@@ -73,6 +74,8 @@ namespace ngcomp
     ar.Shallow(fes);
     for (auto i : Range(4))
       ar & diffop[i];
+    if (ar.Input())
+      diffop.SetLevel (diffop.FirstLevel());
     ar & comp;
   }
   
@@ -111,9 +114,11 @@ namespace ngcomp
 
   GridFunctionCoefficientFunction ::
   GridFunctionCoefficientFunction (shared_ptr<GridFunction> agf, shared_ptr<ProxyFunction> proxy)
-    : GridFunctionCoefficientFunction(agf, proxy->Evaluator(), proxy->TraceEvaluator(),
-                                      proxy->TTraceEvaluator())
-  { } 
+    : GridFunctionCoefficientFunction(agf, proxy->Evaluators())
+  {
+    if (auto op = proxy->Evaluator())
+      CheckOperatorSpace (*op, proxy->GetFESpace().get(), *fes, op->VB(), true);
+  } 
 
   GridFunction :: ~GridFunction()
   { 
@@ -141,6 +146,8 @@ namespace ngcomp
     static Timer t ("GridFunction Archive"); RegionTimer r (t);
     
     GridFunctionCoefficientFunction::DoArchive(archive);
+    if (archive.Input())
+      diffop.SetLevel (VOL);
 
     archive & name & flags & flaglist;
     archive.Shallow(fespace);
@@ -250,10 +257,16 @@ namespace ngcomp
     << "autoupdate = " << autoupdate << endl;
   }
 
+  void GridFunction :: ThrowMultiDim (int comp) const
+  {
+    throw Exception ("GridFunction '" + GetName() + "' has no multidim component " + ToString(comp) +
+                     " (multidim = " + ToString(vec.Size()) + ")");
+  }
+
   Array<MemoryUsage> GridFunction :: GetMemoryUsage () const
   {
     //if (&const_cast<GridFunction&> (*this).GetVector())
-    if (this->GetVectorPtr())
+    if (vec.Size() && vec[0])
       {
 	// int olds = mu.Size();
 	//const_cast<GridFunction&> (*this).GetVector().MemoryUsage (mu);
@@ -408,7 +421,8 @@ namespace ngcomp
 
     if (eval_2d || eval_3d)
       {
-        netgen::SolutionData * vis = new VisualizeCoefficientFunction (ma, gf);
+        // called from the GridFunction constructor, before its first Update
+        netgen::SolutionData * vis = new VisualizeCoefficientFunction (ma, gf, true);
         Ng_SolutionData soldata;
         Ng_InitSolutionData (&soldata);
         
@@ -504,6 +518,8 @@ namespace ngcomp
   shared_ptr<CoefficientFunction>
   GridFunction :: Operator (shared_ptr<DifferentialOperator> diffop) const
   {
+    if (!diffop)
+      throw Exception ("operator not available for " + GetFESpace()->GetClassName());
     shared_ptr<GridFunctionCoefficientFunction> coef;
     auto self = dynamic_pointer_cast<GridFunction> (const_cast<GridFunction*>(this)->shared_from_this());
     
@@ -532,6 +548,8 @@ namespace ngcomp
     if (!GetFESpace()->GetAdditionalEvaluators().Used(name))
       throw Exception(string("Operator \"") + name + string("\" does not exist for ") + GetFESpace()->GetClassName() + string("!"));
     auto diffop = GetFESpace()->GetAdditionalEvaluators()[name];
+    if (!diffop)
+      throw Exception(string("Operator \"") + name + string("\" not available for ") + GetFESpace()->GetClassName());
     auto self = dynamic_pointer_cast<GridFunction>
       (const_cast<GridFunction*>(this)->shared_from_this());
     shared_ptr<GridFunctionCoefficientFunction> coef;
@@ -1118,6 +1136,8 @@ namespace ngcomp
 
 
 	int ndof = this->GetFESpace()->GetNDof();
+        CheckAllocationSize (this->multidim, size_t(ndof)*this->GetFESpace()->GetDimension()*sizeof(TSCAL) + 128,
+                             "GridFunction vectors");
 
 	for (int i = 0; i < this->multidim; i++)
 	  {
@@ -1157,6 +1177,10 @@ namespace ngcomp
         for(auto comp : this->compgfs)
           if(!comp.expired())
             comp.lock()->Update();
+      }
+    catch (AllocationException &)
+      {
+        throw;
       }
     catch (Exception & e)
       {
@@ -1225,7 +1249,7 @@ namespace ngcomp
 				   shared_ptr<DifferentialOperator> atttrace_diffop,
                                    int acomp)
     : CoefficientFunctionNoDerivative(1, false),
-      diffop{adiffop,atrace_diffop, attrace_diffop, atttrace_diffop},
+      diffop(adiffop, atrace_diffop, attrace_diffop, atttrace_diffop),
       comp (acomp) 
   {
     ; // SetDimensions (gf->Dimensions());
@@ -1247,24 +1271,32 @@ namespace ngcomp
 				   shared_ptr<DifferentialOperator> attrace_diffop,
 				   shared_ptr<DifferentialOperator> atttrace_diffop,                                   
                                    int acomp)
+    : GridFunctionCoefficientFunction (agf, EvaluatorTable (adiffop, atrace_diffop, attrace_diffop, atttrace_diffop), acomp)
+  {
+    // the first operator given is the function, Trace() goes below it
+    diffop.SetLevel (diffop.FirstLevel());
+  }
+
+  GridFunctionCoefficientFunction :: 
+  GridFunctionCoefficientFunction (shared_ptr<GridFunction> agf,
+                                   const EvaluatorTable & adiffop, int acomp)
     : CoefficientFunctionNoDerivative(1,agf->IsComplex()),
       gf_shared_ptr(agf),
       gf(agf.get()),
-      diffop{adiffop,atrace_diffop,attrace_diffop, atttrace_diffop},
+      diffop(adiffop),
       comp (acomp) 
   {
     fes = gf->GetFESpace();
+    for (VorB vb : { VOL, BND, BBND, BBBND })
+      if (diffop[vb])
+        CheckOperatorSpace (*diffop[vb], nullptr, *fes, vb, false);
     if (diffop[VOL] && !diffop[BND])
       diffop[BND] = diffop[VOL]->GetTrace();
     if (diffop[BND] && !diffop[BBND])
       diffop[BBND] = diffop[BND]->GetTrace();
     
-    for (auto vb : { VOL, BND, BBND } )
-      if (diffop[vb])
-        {
-          SetDimensions (diffop[vb]->Dimensions());
-          break;
-        }
+    if (auto op = diffop.First())
+      SetDimensions (op->Dimensions());
 
     SetVariable(true);
   }
@@ -1278,6 +1310,7 @@ namespace ngcomp
     fes = gf->GetFESpace();
     SetDimensions (gf->Dimensions());
     diffop[abfi->VB()] = make_shared<CalcFluxDifferentialOperator> (abfi, false);
+    diffop.SetLevel (abfi->VB());
     /*
     if (bfi->VB() == VOL)
     diffop = make_shared<CalcFluxDifferentialOperator> (bfi, false);
@@ -1293,6 +1326,87 @@ namespace ngcomp
   ~GridFunctionCoefficientFunction ()
   {
     ;
+  }
+
+  string GridFunctionCoefficientFunction :: GetDescription () const
+  {
+    if (description.length()) return description;
+    return gf ? "GridFunction '" + gf->GetName() + "'" : string("GridFunctionCoefficientFunction");
+  }
+  
+  void GridFunctionCoefficientFunction :: CheckContext (const CFContext & ctx) const
+  {
+    if (!gf || !fes) return;
+    auto & ma = fes->GetMeshAccess();
+    if (gf->GetLevelUpdated() < ma->GetNLevels())
+      throw Exception ("GridFunction is not up to date with its mesh (refined without Update)");
+    if (comp < 0 || comp >= gf->GetMultiDim())
+      throw Exception ("GridFunction has no multidim component " + ToString(comp) +
+                       " (multidim = " + ToString(gf->GetMultiDim()) + ")");
+    if (ctx.mesh != ma.get())
+      {
+        // other (or no) mesh: point search, evaluation inside the found element
+        // (volume elements, boundary elements of meshes without volume elements)
+        VorB svb = ma->GetNE(VOL) ? VOL : BND;
+        if (!diffop[svb] || diffop[svb]->OnlyOnFacets())
+          throw Exception ("GridFunction on " + fes->GetClassName() + " cannot be evaluated on points of another mesh");
+        // the point search reads mesh-dimension many coordinates
+        if (ctx.dim >= 0 && ctx.dim != ma->GetDimension())
+          throw Exception ("GridFunction on a mesh of dimension " + ToString(ma->GetDimension()) +
+                           " cannot be evaluated at points of dimension " + ToString(ctx.dim) +
+                           " (another mesh), map the points with CoordinateTrafo");
+        return;
+      }
+    // Evaluate relies on these, it does not test them
+    VorB evb = ctx.EvalVB();
+    if (!diffop[evb])
+      {
+        // a function living on elements of higher co-dimension is zero here
+        if (evb >= diffop.Level() && evb < diffop.FirstLevel())
+          return;
+        throw Exception ("GridFunction on " + fes->GetClassName() + " has no evaluator for " + ToString(evb) +
+                         " elements, maybe a Trace() is missing");
+      }
+    if (diffop[evb]->OnlyOnFacets() && !ctx.OnElementFacet())
+      throw Exception ("GridFunction on " + fes->GetClassName() + " cannot be evaluated inside elements");
+  }
+
+  void CheckDeformation (const GridFunction & gf, const MeshAccess & ma)
+  {
+    auto fes = gf.GetFESpace();
+    if (fes->GetMeshAccess().get() != &ma)
+      throw Exception ("deformation: the GridFunction lives on another mesh");
+    if (gf.IsComplex())
+      throw Exception ("deformation: the GridFunction must be real");
+    if (gf.Dimension() != ma.GetDimension())
+      throw Exception ("deformation: needs a GridFunction with dim = " + ToString(ma.GetDimension()) +
+                       ", got dim = " + ToString(gf.Dimension()));
+    if (gf.GetLevelUpdated() < ma.GetNLevels())
+      throw Exception ("deformation: the GridFunction is not up to date with its mesh");
+    LocalHeap lh(1000*1000, "CheckDeformation");
+    for (VorB vb : { VOL, BND, BBND })
+      {
+        int dims = ma.GetDimension() - int(vb);
+        if (dims < 1) break;
+        for (ElementId ei : RepresentativeElements (ma, vb))
+          {
+            HeapReset hr(lh);
+            const FiniteElement & fel = fes->GetFE (ei, lh);
+            const FiniteElement * sfel = &fel;
+            if (auto vfel = dynamic_cast<const VectorFiniteElement*> (&fel))
+              sfel = &(*vfel)[0];
+            bool ok = false;
+            switch (dims)
+              {
+              case 1: ok = dynamic_cast<const ScalarFiniteElement<1>*> (sfel); break;
+              case 2: ok = dynamic_cast<const ScalarFiniteElement<2>*> (sfel); break;
+              case 3: ok = dynamic_cast<const ScalarFiniteElement<3>*> (sfel); break;
+              }
+            if (!ok)
+              throw Exception ("deformation: " + fes->GetClassName() + " provides no H1-type elements on " +
+                               ToString(ma.GetElType(ei)) + " (" + ToString(vb) + ") elements");
+          }
+      }
   }
 
   int GridFunctionCoefficientFunction::Dimension() const
@@ -1313,7 +1427,7 @@ namespace ngcomp
 
   Array<int> GridFunctionCoefficientFunction::Dimensions() const
   {
-    for (auto vb : { VOL, BND, BBND })
+    for (auto vb : { VOL, BND, BBND, BBBND })
       if (diffop[vb])
         return Array<int> (diffop[vb]->Dimensions());
     /*
@@ -1340,9 +1454,12 @@ namespace ngcomp
 
 
     
-  bool GridFunctionCoefficientFunction :: DefinedOn (const ElementTransformation & trafo)
+  bool GridFunctionCoefficientFunction :: LocallyDefinedOn (const ElementTransformation & trafo) const
   {
-    return fes->DefinedOn(trafo.VB(), trafo.GetElementIndex());
+    // another mesh: region numbers don't match, evaluation searches the point
+    if (!trafo.BelongsToMesh (fes->GetMeshAccess().get())) return true;
+    // no operator: the function lives on elements of another co-dimension
+    return diffop[trafo.VB()] && fes->DefinedOn(trafo.VB(), trafo.GetElementIndex());
   }
     
   bool GridFunctionCoefficientFunction::IsComplex() const
@@ -1381,14 +1498,11 @@ namespace ngcomp
 
     const shared_ptr<MeshAccess> & ma = fes->GetMeshAccess();
 
-    if (gf->GetLevelUpdated() != ma->GetNLevels())
-    {
-      result = 0.0;
-      return;
-    }
-    
     if (!trafo.BelongsToMesh (ma.get()))
       {
+        // point search: the mesh of the gf may have been refined after the gate
+        if (gf->GetLevelUpdated() < ma->GetNLevels())
+          throw Exception ("GridFunction is not up to date with its mesh (refined without Update)");
         IntegrationPoint rip;
         ElementId elnr2 = ma->FindElementOfPoint 
           // (static_cast<const DimMappedIntegrationPoint<2>&> (ip).GetPoint(),
@@ -1404,7 +1518,7 @@ namespace ngcomp
         return Evaluate (trafo2(rip, lh2), result);
       }
     
-    if (!fes->DefinedOn (ei.VB(),trafo.GetElementIndex()))
+    if (!diffop[ei.VB()] || !fes->DefinedOn (ei.VB(),trafo.GetElementIndex()))
       { 
         result = 0.0; 
         return;
@@ -1417,10 +1531,7 @@ namespace ngcomp
     VectorMem<50> elu(fel.GetNDof()*dim);
     
     gf->GetElementVector (comp, el, elu);
-    if (diffop[ei.VB()])
-      diffop[ei.VB()] -> Apply(fel, ip, elu, result, lh2);
-    else
-      result = 0.0;
+    diffop[ei.VB()] -> Apply(fel, ip, elu, result, lh2);
   }
 
   void GridFunctionCoefficientFunction :: 
@@ -1431,12 +1542,6 @@ namespace ngcomp
     // static Timer timer ("GFCoeffFunc::Eval-scal", NoTracing, NoTiming);
     // RegionTimer reg (timer);
 
-    if (gf -> GetLevelUpdated() < gf->GetFESpace()->GetMeshAccess()->GetNLevels())
-      {
-        result = 0.0;
-        return;
-      }
-    
     const int elnr = ip.GetTransformation().GetElementNr();
     VorB vb = ip.GetTransformation().VB();
     ElementId ei(vb, elnr);
@@ -1445,6 +1550,8 @@ namespace ngcomp
     
     if (!ip.GetTransformation().BelongsToMesh (ma.get()))
       {
+        if (gf->GetLevelUpdated() < ma->GetNLevels())
+          throw Exception ("GridFunction is not up to date with its mesh (refined without Update)");
         IntegrationPoint rip;
         ElementId elnr = ma->FindElementOfPoint(ip.GetPoint(), rip, true); // buildtree not yet threadsafe (maybe now ?)
         if (elnr.IsInvalid())
@@ -1457,7 +1564,7 @@ namespace ngcomp
         return;
       }
 
-    if (!fes->DefinedOn (vb,ip.GetTransformation().GetElementIndex()))
+    if (!diffop[vb] || !fes->DefinedOn(vb,ip.GetTransformation().GetElementIndex()))
       { 
         result = 0.0; 
         return;
@@ -1470,11 +1577,7 @@ namespace ngcomp
     VectorMem<50, Complex> elu(fel.GetNDof()*dim);
 
     gf->GetElementVector (comp, el, elu);
-
-    if (diffop[vb])
-      diffop[vb]->Apply (fel, ip, elu, result, lh2);
-    else
-      result = 0.0;
+    diffop[vb]->Apply (fel, ip, elu, result, lh2);
   }
 
 
@@ -1482,11 +1585,6 @@ namespace ngcomp
   Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<double> hvalues) const
   {
     auto values = hvalues.AddSize(ir.Size(), Dimension());
-    if (gf -> GetLevelUpdated() < gf->GetFESpace()->GetMeshAccess()->GetNLevels())
-      {
-        values = 0.0;
-        return;
-      }
 
     ProxyUserData * ud = (ProxyUserData*)ir.GetTransformation().userdata;
     if (ud)
@@ -1516,7 +1614,7 @@ namespace ngcomp
         return;
       }
     
-    if (!fes->DefinedOn(vb, trafo.GetElementIndex())) 
+    if (!diffop[vb] || !fes->DefinedOn(vb, trafo.GetElementIndex())) 
       { 
         values = 0.0; 
         return;
@@ -1531,10 +1629,7 @@ namespace ngcomp
 
     gf->GetElementVector (comp, el, elu);
 
-    if (diffop[vb])
-      diffop[vb]->Apply (fel, ir, elu, values, lh2);
-    else
-      throw Exception ("don't know how I shall evaluate, vb = "+ToString(vb));
+    diffop[vb]->Apply (fel, ir, elu, values, lh2);
 
 
     if (ud)
@@ -1551,11 +1646,6 @@ namespace ngcomp
   Evaluate (const BaseMappedIntegrationRule & ir, BareSliceMatrix<Complex> hvalues) const
   {
     auto values = hvalues.AddSize(ir.Size(), Dimension());    
-    if (gf -> GetLevelUpdated() < gf->GetFESpace()->GetMeshAccess()->GetNLevels())
-      {
-        values = 0.0;
-        return;
-      }
 
     ProxyUserData * ud = (ProxyUserData*)ir.GetTransformation().userdata;
     if (ud)
@@ -1588,7 +1678,7 @@ namespace ngcomp
         return;
       }
     
-    if (!fes->DefinedOn(vb, trafo.GetElementIndex())) 
+    if (!diffop[vb] || !fes->DefinedOn(vb, trafo.GetElementIndex())) 
       { 
         values = 0.0; 
         return;
@@ -1614,10 +1704,7 @@ namespace ngcomp
     else if (fes->GetIntegrator(vb))
       fes->GetIntegrator(vb) ->CalcFlux (fel, ir, elu, values, false, lh2);
     */
-    if (diffop[vb])
-      diffop[vb]->Apply (fel, ir, elu, values, lh2);
-    else
-      throw Exception ("don't know how I shall evaluate complex "+ToString(vb));
+    diffop[vb]->Apply (fel, ir, elu, values, lh2);
 
     if (ud)
       {
@@ -1636,13 +1723,6 @@ namespace ngcomp
   Evaluate (const SIMD_BaseMappedIntegrationRule & ir,
             BareSliceMatrix<SIMD<double>> bvalues) const
   {
-    // if (gf -> GetLevelUpdated() < gf->GetFESpace()->GetMeshAccess()->GetNLevels())
-    if (gf -> GetLevelUpdated() < gf->GetMeshAccess()->GetNLevels())
-      {
-        bvalues.AddSize(Dimension(), ir.Size()) = 0.0;
-        return;
-      }
-    
     ProxyUserData * ud = (ProxyUserData*)ir.GetTransformation().userdata;
     if (ud)
       {
@@ -1674,7 +1754,7 @@ namespace ngcomp
         return;
       }
     
-    if (!fes->DefinedOn(vb,trafo.GetElementIndex())) 
+    if (!diffop[vb] || !fes->DefinedOn(vb,trafo.GetElementIndex())) 
       { 
         values = 0.0; 
         return;
@@ -1701,20 +1781,7 @@ namespace ngcomp
       throw Exception ("GridFunctionCoefficientFunction: SIMD evaluate not possible 2");
       // fes.GetIntegrator(boundary) ->CalcFlux (fel, ir, elu, values, false, lh2);
     */
-    if (diffop[vb])
-      diffop[vb]->Apply (fel, ir, elu, values);
-    else
-      {
-        bool foundone = false;
-        for (auto i : {VOL, BND, BBND, BBBND})
-          if (diffop[i] && diffop[i]->SupportsVB(vb))
-            {
-              diffop[i]->Apply (fel, ir, elu, values);
-              foundone = true;
-            }
-        if (!foundone)
-          throw Exception ("GridFunctionCoefficientFunction: SIMD: don't know how I shall evaluate");
-      }
+    diffop[vb]->Apply (fel, ir, elu, values);
 
     if (ud)
       {
@@ -1734,12 +1801,6 @@ namespace ngcomp
     HeapReset hr(lh2);
 
     auto values = bvalues.AddSize(Dimension(), ir.Size());
-
-    if (gf -> GetLevelUpdated() < gf->GetFESpace()->GetMeshAccess()->GetNLevels())
-      {
-        values = 0.0;
-        return;
-      }
 
     ProxyUserData * ud = (ProxyUserData*)ir.GetTransformation().userdata;
     if (ud)
@@ -1771,7 +1832,7 @@ namespace ngcomp
         return;
       }
     
-    if (!fes.DefinedOn(vb, trafo.GetElementIndex())) 
+    if (!diffop[vb] || !fes.DefinedOn(vb, trafo.GetElementIndex())) 
       { 
         values = 0.0; 
         return;
@@ -1800,10 +1861,7 @@ namespace ngcomp
       throw Exception ("GridFunctionCoefficientFunction: SIMD evaluate not possible 2");
       // fes.GetIntegrator(boundary) ->CalcFlux (fel, ir, elu, values, false, lh2);
       */
-    if (diffop[vb])
-      diffop[vb]->Apply (fel, ir, elu, values);    
-    else
-      throw Exception ("GridFunctionCoefficientFunction: SIMD: don't know how I shall evaluate");    
+    diffop[vb]->Apply (fel, ir, elu, values);    
 
     if (ud)
       {
@@ -1836,7 +1894,12 @@ namespace ngcomp
       }
     
     if ( (CoefficientFunction*)gf == var)
-      return dir->Operator(diffop[0]);
+      {
+        auto op = diffop.First();
+        if (!op)
+          throw Exception ("Diff: operator not available for " + gf->GetFESpace()->GetClassName());
+        return dir->Operator(op);
+      }
 
         /*
     if (auto gfvar = dynamic_cast<const GridFunction*> (var))
@@ -1857,14 +1920,10 @@ namespace ngcomp
   {
     // auto tracecf = make_shared<GridFunctionCoefficientFunction> (*this);
     shared_ptr<GridFunction> hgf = gf_shared_ptr ? gf_shared_ptr : dynamic_pointer_cast<GridFunction> (gf->shared_from_this());
-    auto tracecf = make_shared<GridFunctionCoefficientFunction> (hgf, diffop[0], diffop[1], diffop[2], diffop[3]);
-    for (int i = 0; i < 4; i++)
-      if (tracecf->diffop[i])
-        {
-          tracecf->diffop[i] = nullptr;  // clear first diffop
-          break;
-        }
-    return tracecf;
+    auto trace = diffop.Trace();
+    if (!trace.First())
+      throw Exception ("don't have a trace, space is " + fes->GetClassName());
+    return make_shared<GridFunctionCoefficientFunction> (hgf, trace);
   }
 
 
@@ -2772,11 +2831,84 @@ namespace ngcomp
 
   VisualizeCoefficientFunction :: 
   VisualizeCoefficientFunction (shared_ptr<MeshAccess> ama,
-				shared_ptr<CoefficientFunction> acf)
+				shared_ptr<CoefficientFunction> acf, bool defer_gate)
     : SolutionData ("coef", acf->Dimension(), false /* complex */),
       ma(ama), cf(acf)
   { 
-    ; // cout << "viscoef, con't" << endl;
+    if (!defer_gate)
+      Gate();
+  }
+
+  void VisualizeCoefficientFunction :: Gate ()
+  {
+    gate_stamp = ma->GetTimeStamp();
+    gate_gfs.SetSize0();
+    gate_levels.SetSize0();
+    cf->TraverseDAG ([&] (CoefficientFunction & node)
+      {
+        const GridFunction * gf = dynamic_cast<const GridFunction*> (&node);
+        if (!gf)
+          if (auto gfcf = dynamic_cast<GridFunctionCoefficientFunction*> (&node))
+            gf = gfcf->GetGridFunctionPtr().get();
+        if (gf && !gate_gfs.Contains(gf))
+          {
+            gate_gfs.Append (gf);
+            gate_levels.Append (gf->GetLevelUpdated());
+          }
+      });
+    int dim = ma->GetDimension();
+    auto accepts = [&] (const CoefficientFunction & c, VorB vb)
+      {
+        try
+          {
+            CheckContext (c, MakeCFContext (*ma, CFContext::EVALUATE, vb));
+            return true;
+          }
+        catch (const Exception &) { return false; }
+      };
+    vol_ok = accepts (*cf, VOL);
+    surfcf = cf;
+    surf_ok = vol_ok;
+    if (dim == 3)
+      {
+        surf_ok = accepts (*cf, BND);
+        if (!surf_ok && vol_ok)
+          {
+            // volume functions without trace are drawn from the volume side
+            auto bcf = MakeBoundaryFromVolumeCoefficientFunction (cf);
+            if (accepts (*bcf, BND))
+              {
+                surfcf = bcf;
+                surf_ok = true;
+              }
+          }
+      }
+    seg_ok = dim >= 2 && accepts (*cf, dim == 2 ? BND : BBND);
+    if (!vol_ok && !surf_ok && !seg_ok)
+      CheckContext (*cf, MakeCFContext (*ma, CFContext::EVALUATE, VOL));
+  }
+
+  // the mesh was refined since the last gate: a new context
+  void VisualizeCoefficientFunction :: Regate ()
+  {
+    bool same = gate_stamp == ma->GetTimeStamp();
+    for (size_t i = 0; i < gate_gfs.Size(); i++)
+      if (gate_gfs[i]->GetLevelUpdated() != gate_levels[i]) same = false;
+    if (same) return;
+    try
+      {
+        Gate();
+      }
+    catch (const Exception & e)
+      {
+        vol_ok = surf_ok = seg_ok = false;
+        // a GridFunction before its first Update is no error
+        bool pending = false;
+        for (auto level : gate_levels)
+          if (level < 0) pending = true;
+        if (!pending)
+          cout << "VisualizeCoefficientFunction: " << e.What() << endl;
+      }
   }
   
   VisualizeCoefficientFunction :: ~VisualizeCoefficientFunction ()
@@ -2788,6 +2920,8 @@ namespace ngcomp
 						 double lam1, double lam2, double lam3,
 						 double * values) 
   {
+    Regate();
+    if (!vol_ok) return false;
     try
       {
     // cout << "viscoef, getval1" << endl;
@@ -2819,6 +2953,8 @@ namespace ngcomp
 	    const double xref[], const double x[], const double dxdxref[],
 	    double * values) 
   {
+    Regate();
+    if (!vol_ok) return false;
     try
       {
     // cout << "viscoef, getval2" << endl;
@@ -2866,6 +3002,8 @@ namespace ngcomp
       }
 
     
+    Regate();
+    if (!vol_ok) return false;
     try
       {
         LocalHeapMem<100000> lh("viscf::GetMultiValue xref");
@@ -2901,6 +3039,8 @@ namespace ngcomp
 		double lam1, double lam2, 
 		double * values) 
   {
+    Regate();
+    if (!surf_ok) return false;
     try
       {
     // cout << "viscoef, getsurfval1" << endl;
@@ -2910,13 +3050,13 @@ namespace ngcomp
     VorB vb = ma->GetDimension() == 3 ? BND : VOL;
     ElementId ei(vb, elnr);
     ElementTransformation & trafo = ma->GetTrafo (ei, lh);
-    if (!cf->DefinedOn(trafo)) return false;    
+    if (!surfcf->DefinedOn(trafo)) return false;    
     BaseMappedIntegrationPoint & mip = trafo(ip, lh);
 
     if (!cf -> IsComplex())
-      cf -> Evaluate (mip, FlatVector<>(GetComponents(), values));
+      surfcf -> Evaluate (mip, FlatVector<>(GetComponents(), values));
     else
-      cf -> Evaluate (mip, FlatVector<Complex>(GetComponents(), (Complex*)values));
+      surfcf -> Evaluate (mip, FlatVector<Complex>(GetComponents(), (Complex*)values));
 
     return true;
 
@@ -2933,6 +3073,8 @@ namespace ngcomp
   bool VisualizeCoefficientFunction ::  
   GetSegmentValue (int segnr, double xref, double * values)
   {
+    Regate();
+    if (!seg_ok) return false;
     try
       {
         LocalHeapMem<100000> lh("viscf::GetSurfValue");
@@ -2978,6 +3120,8 @@ namespace ngcomp
                      const SIMD<double> * dxdxref,
                      SIMD<double> * values)
   {
+    Regate();
+    if (!surf_ok) return false;
     try
       {
         /*   todo
@@ -2994,7 +3138,7 @@ namespace ngcomp
         
         LocalHeapMem<1000000> lh("viscf::getmultisurfvalue");
         ElementTransformation & eltrans = ma->GetTrafo (ei, lh);
-        if (!cf->DefinedOn(eltrans)) return false;
+        if (!surfcf->DefinedOn(eltrans)) return false;
 
         FlatMatrix<SIMD<double>> mvalues(GetComponents(), npts, (SIMD<double>*)values);
 
@@ -3021,7 +3165,7 @@ namespace ngcomp
                     mir[k] = SIMD<MappedIntegrationPoint<2,3>> (ir[k], eltrans, vx, mdxdxref);
                   }
                 
-                cf -> Evaluate (mir, mvalues.Cols(base, base+ni));
+                surfcf -> Evaluate (mir, mvalues.Cols(base, base+ni));
               }
             else
               {
@@ -3036,12 +3180,12 @@ namespace ngcomp
                         mir[k] = SIMD<MappedIntegrationPoint<2,2>> (ir[k], eltrans, vx, mdxdxref);
                       }
                     
-                    cf -> Evaluate (mir, mvalues.Cols(base, base+ni));
+                    surfcf -> Evaluate (mir, mvalues.Cols(base, base+ni));
                   }
                 else
                   {
                     SIMD_MappedIntegrationRule<2,2> mir(ir, eltrans, lh);
-                    cf -> Evaluate (mir, mvalues.Cols(base, base+ni));
+                    surfcf -> Evaluate (mir, mvalues.Cols(base, base+ni));
                   }
               }
           }
@@ -3076,6 +3220,8 @@ namespace ngcomp
         return isdefined;
       }
 
+    Regate();
+    if (!surf_ok) return false;
     try
       {
     
@@ -3087,7 +3233,7 @@ namespace ngcomp
     ElementId ei(vb, selnr);
     LocalHeapMem<100000> lh("viscf::getmultisurfvalue");
     ElementTransformation & eltrans = ma->GetTrafo (ei, lh);
-    if (!cf->DefinedOn(eltrans)) return false;
+    if (!surfcf->DefinedOn(eltrans)) return false;
 
     if (cf -> IsComplex())
       {
@@ -3118,7 +3264,7 @@ namespace ngcomp
           }
 
         // RegionTimer r2(t2);
-        cf -> Evaluate (mir, mvalues1);
+        surfcf -> Evaluate (mir, mvalues1);
       }
     else
       {
@@ -3133,12 +3279,12 @@ namespace ngcomp
                 mir[k] = MappedIntegrationPoint<2,2> (ir[k], eltrans, vx, mdxdxref);
               }
             // RegionTimer r2(t2);            
-            cf -> Evaluate (mir, mvalues1);
+            surfcf -> Evaluate (mir, mvalues1);
           }
         else
           {
             MappedIntegrationRule<2,2> mir(ir, eltrans, lh);
-            cf -> Evaluate (mir, mvalues1);
+            surfcf -> Evaluate (mir, mvalues1);
           }
       }
 

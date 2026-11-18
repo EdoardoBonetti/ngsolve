@@ -29,13 +29,12 @@ protected:
   // bool is_complex;
   bool is_other;    // neighbour element (DG)
   shared_ptr<ProxyFunction> primaryproxy;   // derivatives and traces point to it
-  shared_ptr<DifferentialOperator> evaluator;
-  shared_ptr<DifferentialOperator> deriv_evaluator;
-  shared_ptr<DifferentialOperator> trace_evaluator;
-  shared_ptr<DifferentialOperator> trace_deriv_evaluator;
-  shared_ptr<DifferentialOperator> ttrace_evaluator;
-  shared_ptr<DifferentialOperator> ttrace_deriv_evaluator;
+  EvaluatorTable evaluators;
+  EvaluatorTable deriv_evaluators;   // canonical derivatives, same level
+  shared_ptr<DifferentialOperator> evaluator;   // evaluators.First(), the active operator
   weak_ptr<ProxyFunction> deriv_proxy;          // weak since we point to the primary proxy
+  weak_ptr<ProxyFunction> trace_proxy;
+  bool is_trace = false;                        // Trace() of the primary proxy
   shared_ptr<CoefficientFunction> boundary_values; // for DG - apply
 
   SymbolTable<shared_ptr<DifferentialOperator>> additional_diffops;
@@ -44,10 +43,25 @@ protected:
   mutable weak_ptr<ProxyFunction> dt;
   mutable shared_ptr<ProxyFunction> anti_dt;
   // int dim;
+
+  shared_ptr<DifferentialOperator> Below (const EvaluatorTable & table, int k) const
+  { return (table.Level()+k < 4) ? table[table.Level()+k] : nullptr; }
 public:
+  // the level of the evaluators is taken for the derivatives
+  ProxyFunction (shared_ptr<ngcomp::FESpace> afes,
+                 bool atestfunction, bool ais_complex,
+                 const EvaluatorTable & aevaluators,
+                 const EvaluatorTable & aderiv_evaluators);
+
+  // one operator, placed at its own co-dimension
+  ProxyFunction (shared_ptr<ngcomp::FESpace> afes,
+                 bool atestfunction, bool ais_complex,
+                 shared_ptr<DifferentialOperator> aevaluator);
+
+  // old interface: operators for VOL, BND, BBND
   ProxyFunction (shared_ptr<ngcomp::FESpace> afes,
                                 bool atestfunction, bool ais_complex,
-                                shared_ptr<DifferentialOperator> aevaluator, 
+                                shared_ptr<DifferentialOperator> aevaluator,
                                 shared_ptr<DifferentialOperator> aderiv_evaluator,
                                 shared_ptr<DifferentialOperator> atrace_evaluator,
                                 shared_ptr<DifferentialOperator> atrace_deriv_evaluator,
@@ -65,16 +79,30 @@ public:
   void GenerateCode(Code &code, FlatArray<int> inputs, int index) const override;
   
   const shared_ptr<DifferentialOperator> & Evaluator() const { return evaluator; }
-  const shared_ptr<DifferentialOperator> & DerivEvaluator() const { return deriv_evaluator; }
-  const shared_ptr<DifferentialOperator> & TraceEvaluator() const { return trace_evaluator; }
-  const shared_ptr<DifferentialOperator> & TraceDerivEvaluator() const { return trace_deriv_evaluator; }
-  const shared_ptr<DifferentialOperator> & TTraceEvaluator() const { return ttrace_evaluator; }
-  const shared_ptr<DifferentialOperator> & TTraceDerivEvaluator() const { return ttrace_deriv_evaluator; }
+  // the operator for elements of co-dimension vb, nullptr if a Trace() is needed
+  shared_ptr<DifferentialOperator> Evaluator (VorB vb) const
+  { return (evaluator && evaluator->SupportsVB(vb)) ? evaluator : nullptr; }
+  shared_ptr<DifferentialOperator> DerivEvaluator() const { return deriv_evaluators.First(); }
+  VorB TraceLevel() const { return evaluators.Level(); }
+  const EvaluatorTable & Evaluators() const { return evaluators; }
+  const EvaluatorTable & DerivEvaluators() const { return deriv_evaluators; }
+
+  // the operator after Trace() down to co-dimension vb
+  const shared_ptr<DifferentialOperator> & TracedEvaluator (VorB vb) const { return evaluators[vb]; }
+
+  // old interface (external packages): operators one and two co-dimensions below the active one
+  shared_ptr<DifferentialOperator> TraceEvaluator() const { return Below(evaluators, 1); }
+  shared_ptr<DifferentialOperator> TraceDerivEvaluator() const { return Below(deriv_evaluators, 1); }
+  shared_ptr<DifferentialOperator> TTraceEvaluator() const { return Below(evaluators, 2); }
+  shared_ptr<DifferentialOperator> TTraceDerivEvaluator() const { return Below(deriv_evaluators, 2); }
 
   shared_ptr<ProxyFunction> Deriv() const;
   shared_ptr<ProxyFunction> Trace() const;
   shared_ptr<CoefficientFunction> Primary() const override
   { return primaryproxy; }
+  // the function itself or its trace, no operator applied
+  bool IsPlain() const
+  { return !primaryproxy || (is_trace && primaryproxy->IsPlain()); }
   
   shared_ptr<ProxyFunction> Dt() const;  
   shared_ptr<ProxyFunction> AntiDt() const;
@@ -230,6 +258,18 @@ public:
   
   virtual shared_ptr<CoefficientFunction>
   Diff (const CoefficientFunction * var, shared_ptr<CoefficientFunction> dir) const override;
+
+  void CheckContext (const CFContext & ctx) const override;
+
+  // boundary values of Other(bnd): evaluated by the DG apply on boundary elements
+  Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
+  {
+    Array<shared_ptr<CoefficientFunction>> in;
+    if (boundary_values) in.Append (boundary_values);
+    return in;
+  }
+  const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const override;
+  bool UsesInputValues() const override { return false; }
 };
 
 
@@ -477,8 +517,12 @@ public:
                                                  VorB aelement_vb);
 
     virtual VorB VB() const override { return vb; }
+    VorB ElementVB() const { return element_vb; }
+    const shared_ptr<CoefficientFunction> & GetIntegrandCF() const { return cf; }
     virtual string Name () const override { return string ("Symbolic LFI"); }
     virtual int GetDimension() const override { return proxies[0]->Evaluator()->BlockDim(); }
+    virtual void CheckElement (const FiniteElement & fel) const override
+    { for (auto proxy : proxies) proxy->Evaluator()->CheckElement(fel); }
 
     virtual void 
     CalcElementVector (const FiniteElement & fel,
@@ -536,6 +580,7 @@ public:
 
     virtual VorB VB() const override { return vb; }
     virtual VorB ElementVB() const { return element_vb; }
+    const shared_ptr<CoefficientFunction> & GetIntegrandCF() const { return cf; }
     virtual xbool IsSymmetric() const override { return is_symmetric ? xbool(true) : xbool(maybe); } 
     virtual string Name () const override { return string ("Symbolic BFI"); }
 
@@ -546,6 +591,12 @@ public:
     // virtual SIMD_IntegrationRule Get_SIMD_IntegrationRuleEB (const FiniteElement & fel, int facetnr, LocalHeap & lh) const;
     
     virtual int GetDimension() const override { return trial_proxies[0]->Evaluator()->BlockDim(); }
+    virtual void CheckElement (const FiniteElement & fel) const override
+    {
+      auto mixedfe = AsMixedFE(fel);
+      for (auto proxy : trial_proxies) proxy->Evaluator()->CheckElement(mixedfe ? mixedfe->FETrial() : fel);
+      for (auto proxy : test_proxies) proxy->Evaluator()->CheckElement(mixedfe ? mixedfe->FETest() : fel);
+    }
     void SetLinearization(shared_ptr<BilinearFormIntegrator> _lin)
     { linearization = _lin; }
 
@@ -708,6 +759,7 @@ public:
 
     virtual VorB VB() const override { return vb; }
     virtual bool BoundaryForm() const override { return vb == BND; }
+    const shared_ptr<CoefficientFunction> & GetIntegrandCF() const { return cf; }
 
     NGS_DLL_HEADER void
     CalcFacetVector (const FiniteElement & volumefel1, int LocalFacetNr1,
@@ -778,6 +830,7 @@ public:
     virtual VorB VB() const { return vb; }
     virtual bool BoundaryForm() const { return vb == BND; }
     virtual xbool IsSymmetric() const { return maybe; } 
+    const shared_ptr<CoefficientFunction> & GetIntegrandCF() const { return cf; }
     
     virtual DGFormulation GetDGFormulation() const { return DGFormulation(neighbor_testfunction,
                                                                           element_boundary); }
@@ -888,8 +941,12 @@ public:
     SymbolicEnergy (shared_ptr<CoefficientFunction> acf, VorB avb, VorB aelement_vb);
 
     virtual VorB VB() const { return vb; }
+    VorB ElementVB() const { return element_vb; }
+    const shared_ptr<CoefficientFunction> & GetIntegrandCF() const { return cf; }
     virtual xbool IsSymmetric() const { return true; } 
     virtual string Name () const { return string ("Symbolic Energy"); }
+    virtual void CheckElement (const FiniteElement & fel) const
+    { for (auto proxy : trial_proxies) proxy->Evaluator()->CheckElement(fel); }
 
 
     using Integrator::GetIntegrationRule;
@@ -947,7 +1004,8 @@ public:
   {
   public:
     shared_ptr<ProxyFunction> proxy;
-    RegionDescriptor vbn;
+    MixedRegionDescriptor vbn;
+    std::any region;   // ngcomp::MixedRegion, if created from one
   };
 
   class DirichletBC 

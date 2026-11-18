@@ -92,7 +92,22 @@ ANY                  1 1 1 1 | 15
 
 
   class FESpace;
+
+  inline bool DefinedAt (const BitArray & mask, int index)
+  { return index >= 0 && mask.Test(index); }
+
   class BilinearForm;
+
+  // typed dummy element DUMMY<ET> (0 dofs) for the runtime element type et
+  template <template <ELEMENT_TYPE> class DUMMY, ELEMENT_TYPE ... ETS>
+  FiniteElement & NewTypedDummyFE (ELEMENT_TYPE et, Allocator & alloc)
+  {
+    FiniteElement * res = nullptr;
+    [[maybe_unused]] bool found = ((et == ETS ? (res = new (alloc) DUMMY<ETS>(), true) : false) || ...);
+    if (!res)
+      throw Exception ("no typed dummy element for element type " + ToString(et));
+    return *res;
+  }
 
   // will be size_t some day 
   typedef int DofId;
@@ -174,11 +189,11 @@ ANY                  1 1 1 1 | 15
     int level_updated;
 
     /// on which subdomains is the space defined ?
-    Array<bool> definedon[4];
+    MixedRegion definedon_region = ~MixedRegion(ma);
 
     /// prototype: what are the Dirichlet boundaries ?
-    BitArray dirichlet_constraints[4];
-    BitArray & dirichlet_boundaries = dirichlet_constraints[1];
+    MixedRegion dirichlet_region = MixedRegion(ma);
+    BitArray & dirichlet_boundaries = dirichlet_region.Mask(BND);
 
     /// dofs on Dirichlet boundary
     BitArray dirichlet_dofs;
@@ -232,6 +247,8 @@ ANY                  1 1 1 1 | 15
     int et_bonus_order[30]; // order increase for element-type
 
     typedef int8_t TORDER;
+    static constexpr int max_order = 127;
+    static constexpr int max_dim = 1<<16;
 
     ORDER_POLICY order_policy = OLDSTYLE_ORDER;
   
@@ -281,6 +298,8 @@ ANY                  1 1 1 1 | 15
 
     /// highest level where update/finalize was called
     int GetLevelUpdated() const { return level_updated; }
+    /// throws if the mesh was refined after the last update
+    void CheckUpToDate() const;
 
     const Table<int> & ElementColoring(VorB vb = VOL) const 
     { return element_coloring[vb]; }
@@ -310,6 +329,7 @@ ANY                  1 1 1 1 | 15
       order_policy = op;
     }
     
+    static void CheckOrder (double order);
     virtual void SetOrder (ELEMENT_TYPE et, TORDER order);
 
     virtual void SetOrder (NodeId ni, int order); 
@@ -382,12 +402,12 @@ ANY                  1 1 1 1 | 15
     {
       const FESpace & fes;
       ElementId ei;
-      const FlatArray<bool> defined_on;
+      const BitArray & defined_on;
       LocalHeap & lh;
       void * heappointer;
     public:
       INLINE ElementIterator (const FESpace & afes, ElementId aei, 
-                              const FlatArray<bool> adefined_on,
+                              const BitArray & adefined_on,
                               LocalHeap & alh)
         : fes(afes), ei(aei), defined_on(adefined_on), 
           lh(alh), heappointer(lh.GetPointer()) { ; }
@@ -396,8 +416,7 @@ ANY                  1 1 1 1 | 15
         lh.CleanUp(heappointer);
         ++ei;
         while (ei.Nr() < fes.GetMeshAccess()->GetNE(VorB(ei)) && 
-               (defined_on.Size() && 
-                !defined_on[fes.GetMeshAccess()->GetElIndex(ei)])
+               !DefinedAt(defined_on, fes.GetMeshAccess()->GetElIndex(ei))
                ) ++ei;
         return *this;
       }
@@ -409,27 +428,27 @@ ANY                  1 1 1 1 | 15
     class ElementRange : public IntRange
     {
       const FESpace & fes;
-      Array<bool> definedon;
+      const BitArray & definedon;
       const VorB vb;
       mutable LocalHeap mylh;
       LocalHeap & lh;
     public:
       INLINE ElementRange (const FESpace & afes, VorB avb, IntRange ar, LocalHeap && lh2) 
         : IntRange(ar), fes(afes),
-          definedon(fes.definedon[avb].Size(),fes.definedon[avb].Addr(0)),
+          definedon(fes.definedon_region.Mask(avb)),
           vb(avb), mylh(std::move(lh2)), lh(mylh)
       { ; }
 
       INLINE ElementRange (const FESpace & afes, VorB avb, IntRange ar, LocalHeap & lh2) 
         : IntRange(ar), fes(afes), 
-          definedon(fes.definedon[avb].Size(),fes.definedon[avb].Addr(0)),
+          definedon(fes.definedon_region.Mask(avb)),
           vb(avb), mylh(), lh(lh2)
       { ; }
 
       ElementRange (const ElementRange & r2) = delete;
 
       INLINE ElementRange (ElementRange && r2) 
-        : IntRange(r2), fes(r2.fes), definedon(std::move(r2.definedon)), vb(r2.vb), 
+        : IntRange(r2), fes(r2.fes), definedon(r2.definedon), vb(r2.vb), 
           mylh(std::move(r2.mylh)),
           lh( (&r2.mylh == &r2.lh) ? mylh : r2.lh)
       { ; }
@@ -442,7 +461,7 @@ ANY                  1 1 1 1 | 15
       {
         ElementId ei = ElementId(vb,First());
         while ((ei.Nr() < IntRange::end()) && 
-               (definedon.Size() && !definedon[fes.GetMeshAccess()->GetElIndex(ei)]))
+               !DefinedAt(definedon, fes.GetMeshAccess()->GetElIndex(ei)))
           ++ei;
         return ElementIterator(fes, ei, definedon, lh);
       }
@@ -472,6 +491,17 @@ ANY                  1 1 1 1 | 15
     /// returns finite element. 
     virtual FiniteElement & GetFE (ElementId ei, Allocator & lh) const = 0;
 
+    /// test hook: checks that GetFE of all elements matches the families expected by the evaluators
+    void CheckElementFamilies (LocalHeap & lh) const;
+
+    /// GetFE and GetDofNrs agree in the number of dofs on elements of vb: one element per
+    /// element class and region, once per mesh and ndof (assembly loops rely on it)
+    void CheckDofConsistency (VorB vb, bool all_elements = false) const;
+  private:
+    mutable size_t dofcheck_meshstamp[4] = { size_t(-1), size_t(-1), size_t(-1), size_t(-1) };
+    mutable size_t dofcheck_ndof[4] = { size_t(-1), size_t(-1), size_t(-1), size_t(-1) };
+  public:
+
 
     /// get dof-nrs of domain or boundary element elnr
     virtual void GetDofNrs (ElementId ei, Array<DofId> & dnums) const = 0;
@@ -497,6 +527,8 @@ ANY                  1 1 1 1 | 15
 
     virtual void GetDofNrs (NodeId ni, Array<DofId> & dnums) const;
     BitArray GetDofs (const Region & reg, const DifferentialOperator * diffop = nullptr) const;
+    // union over the VorB slices, no closure
+    BitArray GetDofs (const MixedRegion & reg, const DifferentialOperator * diffop = nullptr) const;
     virtual IntRange GetRange (const DifferentialOperator & diffop) const;
     
     Table<int> CreateDofTable (VorB vorb) const;
@@ -545,32 +577,25 @@ ANY                  1 1 1 1 | 15
     void ConnectAutoUpdate();
     
 
-    auto & DefinedOn(VorB vb) const { return definedon[vb]; }
+    const BitArray & DefinedOn(VorB vb) const { return definedon_region.Mask(vb); }
     
     bool DefinedOn(VorB vb, int domnr) const
-    { return !definedon[vb].Size() || definedon[vb][domnr]; }
+    { return DefinedAt(definedon_region.Mask(vb), domnr); }
 
+    bool DefinedOnAll (VorB vb) const
+    {
+      auto & m = definedon_region.Mask(vb);
+      return m.NumSet() == m.Size();
+    }
 
     bool DefinedOn (ElementId id) const
     {
-      if(!definedon[id.VB()].Size()) return true;
-      return definedon[id.VB()][ma->GetElement(id).GetIndex()];
+      return DefinedAt(definedon_region.Mask(id.VB()), ma->GetElement(id).GetIndex());
     }
 
     bool DefinedOn (Ngs_Element el) const
     {
-      if(!definedon[el.VB()].Size()) return true;
-      return definedon[el.VB()][el.GetIndex()];
-    }
-
-    xbool DefinedOnX (Ngs_Element el) const
-    {
-      // a temporary workaround,
-      // clean solution will be to set definedon[BND] correctly
-      if (el.VB() <= BND) return DefinedOn(el);
-      
-      if (!definedon[el.VB()].Size()) return maybe;
-      return definedon[el.VB()][el.GetIndex()];
+      return DefinedAt(definedon_region.Mask(el.VB()), el.GetIndex());
     }
 
     
@@ -584,11 +609,13 @@ ANY                  1 1 1 1 | 15
     void SetDefinedOnBoundary (const BitArray & defon)
      { SetDefinedOn(BND,defon); }
 
-    const Array<bool> & GetDefinedOn (VorB vb) const { return definedon[vb]; }
+    const BitArray & GetDefinedOn (VorB vb) const { return definedon_region.Mask(vb); }
+    MixedRegion GetDefinedOnMixedRegion () const { return definedon_region.Copy(); }
 
     ///
     void SetDirichletBoundaries (const BitArray & dirbnds);
-    const BitArray & GetDirichletBoundaries (VorB vb) const { return dirichlet_constraints[vb]; }
+    const BitArray & GetDirichletBoundaries (VorB vb) const { return dirichlet_region.Mask(vb); }
+    MixedRegion GetDirichletRegion () const { return dirichlet_region.Copy(); }
 
 
     /// Get reference element for tet, prism, trig, etc ..
@@ -601,6 +628,10 @@ ANY                  1 1 1 1 | 15
     [[deprecated("Use LowOrderFESpacePtr instead!")]]                
     const FESpace & LowOrderFESpace () const { return *low_order_space; }
     shared_ptr<FESpace> LowOrderFESpacePtr () const { return low_order_space; }
+    /// the space producing the elements (wrappers return their base's)
+    virtual const FESpace * ElementSpace () const { return this; }
+    /// op is one of the space's own evaluators
+    bool OwnsOperator (const DifferentialOperator * op) const;
     shared_ptr<BaseMatrix> LowOrderEmbedding () const { return low_order_embedding; }
     shared_ptr<BaseMatrix> LowOrderRestriction () const { return low_order_restriction; }    
     
@@ -629,7 +660,8 @@ ANY                  1 1 1 1 | 15
 
     void GetFilteredDofs(COUPLING_TYPE doffilter, BitArray & output, bool freedofsonly=true) const;
     /// blocks for block-Jacobi / block-Gauss-Seidel, flag blocktype
-    shared_ptr<Table<int>> CreateSmoothingBlocks (const Flags & flags) const;
+    /// virtual for existing add-ons, new spaces override CreateSpecificSmoothingBlocks
+    virtual shared_ptr<Table<int>> CreateSmoothingBlocks (const Flags & flags) const;
     /// free dofs respecting condense, subassembled and additional constraints
     shared_ptr<BitArray> GetSmoothingFreeDofs (const Flags & flags) const;
     /// blocks from named types: vertex, edge, vertexpatch, ...
@@ -829,20 +861,20 @@ ANY                  1 1 1 1 | 15
     /// is the FESpace defined for this sub-domain nr ?
     [[deprecated("Use Definedon(VorB,int) instead")]]
     bool DefinedOn (int domnr) const
-    { return !definedon[VOL].Size() || definedon[VOL][domnr]; }
+    { return DefinedAt(definedon_region.Mask(VOL), domnr); }
     /// is the FESpace defined for this boundary nr ?
     [[deprecated("Use Definedon(VorB,int) instead")]]
     bool DefinedOnBoundary (int bnr) const
-    {return !definedon[BND].Size() || definedon[BND][bnr]; }
+    { return DefinedAt(definedon_region.Mask(BND), bnr); }
 
     /// is the FESpace defined for this sub-domain / boundary nr ?
     [[deprecated("Use DefinedOn(VorB, int) instead")]]
     bool DefinedOn (int index, bool bound) const
     {
       if (bound)
-        return !definedon[BND].Size() || definedon[BND][index];
+        return DefinedAt(definedon_region.Mask(BND), index);
       else
-        return !definedon[VOL].Size() || definedon[VOL][index];
+        return DefinedAt(definedon_region.Mask(VOL), index);
     }
 
     [[deprecated("Use TransformMat with VorB  instead of bool")]]
@@ -945,6 +977,39 @@ ANY                  1 1 1 1 | 15
 			       VorB vb, 
 			       LocalHeap & clh, 
 			       const function<void(FESpace::Element,LocalHeap&)> & func);
+
+  /*
+    Can operator op (of space opspace, may be null) act on the elements of space on elvb ?
+    level 1: same element-producing space (wrappers, low-order space)
+    level 2: op declares its element type, checked on one element per element type
+    level 3: throws (if !strict, undeclared operators are accepted)
+   */
+  NGS_DLL_HEADER void CheckOperatorSpace (const DifferentialOperator & op, const FESpace * opspace,
+                                          const FESpace & space, VorB elvb, bool strict = true);
+
+  /// one element per element type of vb (cached element classes of the mesh)
+  NGS_DLL_HEADER Array<ElementId> RepresentativeElements (const MeshAccess & ma, VorB vb);
+
+  /// context of an integral or evaluation on mesh ma
+  NGS_DLL_HEADER CFContext MakeCFContext (const MeshAccess & ma, CFContext::Purpose purpose,
+                                          VorB vb, VorB element_vb = VOL, bool skeleton = false,
+                                          bool allow_complex = true);
+
+  /// the gate for point evaluation, cached in cf for repeated calls with the same mesh and VorB
+  NGS_DLL_HEADER void CheckPointContext (const CoefficientFunction & cf, const MeshAccess * ma,
+                                         VorB vb, int dim, VorB element_vb);
+  NGS_DLL_HEADER void CheckPointContext (const CoefficientFunction & cf, const BaseMappedIntegrationPoint & mip);
+
+  /// MeshPoint refers to a live mesh and a valid element (forged numpy records, dead meshes)
+  NGS_DLL_HEADER void CheckMeshPoint (const MeshPoint & mp, const MeshAccess * known_live = nullptr);
+
+  /// density rho of the mass operators (Mass, InvM, SolveM, ApplyM)
+  NGS_DLL_HEADER void CheckMassDensity (const FESpace & fes, const CoefficientFunction * rho, const Region * definedon);
+
+  /// the context gate for an integrator added to a form
+  NGS_DLL_HEADER void CheckIntegratorContext (const Integrator & igt, CFContext::Purpose purpose,
+                                              shared_ptr<FESpace> trialspace, shared_ptr<FESpace> testspace,
+                                              bool allow_complex);
 
   // rows of elmat from the local basis of fes to the element dofs: T^T elmat.
   // for the columns call it with Trans(elmat), which flips the ordering
@@ -1300,6 +1365,7 @@ ANY                  1 1 1 1 | 15
   public:
     MatrixFESpace (shared_ptr<FESpace> space, int avdim, const Flags & flags,
                    bool checkflags = false);
+    int GetVDim () const { return vdim; }
     virtual string GetClassName () const override;
     FiniteElement & GetFE (ElementId ei, Allocator & lh) const override;    
   };
@@ -1316,6 +1382,9 @@ ANY                  1 1 1 1 | 15
     {
       Array<string> dirichlet_comp;
       string dirnames[] = { "dirichletx", "dirichlety", "dirichletz" };
+      if constexpr (requires { typename BASESPACE::vector_needs_tangent_space; })
+        if (ma->GetDimension() == 1)
+          throw Exception ("VectorSurfaceL2 is not defined on 1D meshes (a point has no tangent space)");
       for (int i = 0; i <  ma->GetDimension(); i++)
         {
           Flags tmpflags = flags;
@@ -1522,6 +1591,8 @@ ANY                  1 1 1 1 | 15
     }
   };
 
+  // region of an additional Dirichlet condition on the mesh ma
+  NGS_DLL_HEADER MixedRegion ResolveRegion (const DirichletBoundary & dbc, const shared_ptr<MeshAccess> & ma);
   
 }
 

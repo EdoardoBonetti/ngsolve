@@ -370,12 +370,12 @@ namespace ngcomp
       nitsche_facet.SetSize(ma->GetNNodes(NT_FACET));
       nitsche_facet = false;
 
-      if(definedon[BND].Size() == 0)
+      if(DefinedOnAll(BND) && DefinedOnAll(VOL))
         nitsche_facet = true;
       else
         {
           for (auto el : ma->Elements(BND))
-            if(definedon[BND][el.GetIndex()])
+            if(DefinedOn(el))
               nitsche_facet[el.Facets()] = true;
         }
     }
@@ -388,7 +388,7 @@ namespace ngcomp
         case VOL:
           {
             auto ngel = ma->GetElement(ei);
-            if(definedon[VOL].Size() == 0 || definedon[VOL][ngel.GetIndex()])
+            if(DefinedOn(ngel))
               {
                 dofs += IntRange(GetNDof());
               }
@@ -476,6 +476,9 @@ namespace ngcomp
     if(autoupdate)
       flags.SetFlag("autoupdate");
     flags.SetFlag("order", order);
+    // the mapping is evaluated on volume and interface elements
+    for (VorB vb : { VOL, BND })
+      CheckContext (*mapping, MakeCFContext (*ma, CFContext::EVALUATE, vb, VOL, false, false));
     if(mapping->Dimension() == 1)
       return make_shared<GlobalInterfaceSpaceD<1>>(ma, flags);
     else if(mapping->Dimension() == 2)

@@ -82,6 +82,7 @@ namespace ngcomp
   class DiffOpDual : public DiffOp<DiffOpDual<D> >
   {
   public:
+    using FiniteElementType = BaseScalarFiniteElement;
     enum { DIM = 1 };
     enum { DIM_SPACE = D };
     enum { DIM_ELEMENT = D };
@@ -97,7 +98,7 @@ namespace ngcomp
                                 MAT && mat, LocalHeap & lh)
     {
       mat.AddSize(DIM_DMAT, fel.GetNDof()) = 0.0;
-      static_cast<const ScalarFiniteElement<D>&>(fel).CalcDualShape (mip, mat.Row(0));
+      static_cast<const BaseScalarFiniteElement&>(fel).CalcDualShape (mip, mat.Row(0));
     }
     template <typename AFEL, typename MIP, typename MAT,
               typename std::enable_if<!std::is_convertible<MAT,BareSliceMatrix<double,ColMajor>>::value, int>::type = 0>
@@ -117,7 +118,7 @@ namespace ngcomp
       FlatVector<SIMD<double>> hx(mir.Size(), &memx[0]);
       for (size_t i = 0; i < mir.Size(); i++)
         hx(i) = x(0,i) / mir[i].GetMeasure();
-      static_cast<const ScalarFiniteElement<D>&>(fel).AddDualTrans (mir.IR(), hx, y);
+      static_cast<const BaseScalarFiniteElement&>(fel).AddDualTrans (mir.IR(), hx, y);
     }    
   };
 
@@ -149,6 +150,7 @@ namespace ngcomp
   class DiffOpDualVector : public DiffOp<DiffOpDualVector<D> >
   {
   public:
+    using FiniteElementType = VectorFiniteElement;
     enum { DIM = 1 };
     enum { DIM_SPACE = D };
     enum { DIM_ELEMENT = D };
@@ -191,13 +193,31 @@ namespace ngcomp
   };
   
   template <int _DIM_SPACE>
-  class DiffOpDualVectorH1<_DIM_SPACE,0> : public DiffOpId<_DIM_SPACE>
+  class DiffOpDualVectorH1<_DIM_SPACE,0> : public DiffOp<DiffOpDualVectorH1<_DIM_SPACE,0>>
   {
-  public:    
+  public:
+    using FiniteElementType = VectorFiniteElement;
+    enum { DIM = 1 };
     enum { DIM_SPACE = _DIM_SPACE };
     enum { DIM_ELEMENT = 0 };
+    enum { DIM_DMAT = _DIM_SPACE };
+    enum { DIFFORDER = 0 };
 
+    static bool SupportsVB (VorB checkvb) { return true; }
     typedef void DIFFOP_TRACE;
+
+    template <typename FEL, typename MIP, typename MAT>
+    static void GenerateMatrix (const FEL & bfel, const MIP & mip,
+                                MAT && mat, LocalHeap & lh)
+    {
+      auto & fel = static_cast<const VectorFiniteElement&> (bfel);
+      mat.AddSize(DIM_DMAT, bfel.GetNDof()) = 0.0;
+      for (int i = 0; i < DIM_SPACE; i++)
+        {
+          auto & feli = static_cast<const BaseScalarFiniteElement&> (fel[i]);
+          feli.CalcShape (mip.IP(), mat.Row(i).Range(fel.GetRange(i)));
+        }
+    }
   };
 
   class H1HOProlongation : public Prolongation
@@ -972,7 +992,7 @@ into the wirebasket.
                Ngs_Element el = (*ma)[ei];
            
 	       // if (!DefinedOn (el)) return;
-               if (DefinedOnX (el).IsTrue())
+               if (DefinedOn (el))
                  {
                    used_vertex[el.Vertices()] = true;
                    if (dim >= 2) used_edge[el.Edges()] = true;
@@ -1845,6 +1865,8 @@ into the wirebasket.
   
   void H1HighOrderFESpace :: GetEdgeDofNrs (int ednr, Array<int> & dnums) const
   {
+    dnums.SetSize0();
+    if (ma->GetDimension() < 2) return;   // 1D: inner dofs of the element
     dnums = GetEdgeDofs (ednr);
   }
 
@@ -2475,6 +2497,7 @@ into the wirebasket.
   class DiffOpDivFreeReconstructVectorH1 : public DiffOp<DiffOpDivFreeReconstructVectorH1<DIM_SPC> >
   {
   public:
+    using FiniteElementType = VectorFiniteElement;
     enum { DIM = 1 };
     enum { DIM_SPACE = DIM_SPC };
     enum { DIM_ELEMENT = DIM_SPC };
@@ -2492,7 +2515,7 @@ into the wirebasket.
       auto & trafo = mip.GetTransformation();
       
       HDivHighOrderFE<ET_TRIG> fel_hdiv(order-1);
-      L2HighOrderFE<ET_TRIG> fel_l2(order-2);
+      L2HighOrderFE<ET_TRIG> fel_l2(max(order-2, 0));
       L2HighOrderFE<ET_TRIG> fel_koszul( max(order-3, -1) );
       // FacetFE<ET_TRIG> fel_facet;
       FacetFE<ET_TRIG> & fel_facet = *new (lh) FacetFE<ET_TRIG>;
@@ -2649,6 +2672,14 @@ into the wirebasket.
 
       switch (ma->GetDimension())
         {
+        case 1:
+          evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorH1<1>>>();
+          flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradVectorH1<1>>>();
+          evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdVectorH1<1,BND>>>();
+          additional_evaluators.Set ("div", make_shared<T_DifferentialOperator<DiffOpDivVectorH1<1>>> ()); 
+          additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradVectorH1<1>>> ());
+          additional_evaluators.Set ("dual", make_shared<T_DifferentialOperator<DiffOpDualVectorH1<1,1>>> ());
+          break;
         case 2:
           evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdVectorH1<2>>>();
           flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpGradVectorH1<2>>>();
@@ -2656,7 +2687,13 @@ into the wirebasket.
           flux_evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpGradBoundaryVectorH1<2>>>();
           additional_evaluators.Set ("div", make_shared<T_DifferentialOperator<DiffOpDivVectorH1<2>>> ()); 
           additional_evaluators.Set ("strain", make_shared<StrainVectorH1DifferentialOperator<2>> ());
-          additional_evaluators.Set ("divfree_reconstruction", make_shared<T_DifferentialOperator<DiffOpDivFreeReconstructVectorH1<2>>> ());
+          {
+            bool alltrigs = true;   // trig-only reconstruction
+            for (size_t i = 0; i < ma->GetNE(VOL); i++)
+              if (ma->GetElType(ElementId(VOL,i)) != ET_TRIG) { alltrigs = false; break; }
+            if (alltrigs)
+              additional_evaluators.Set ("divfree_reconstruction", make_shared<T_DifferentialOperator<DiffOpDivFreeReconstructVectorH1<2>>> ());
+          }
           additional_evaluators.Set ("Grad", make_shared<T_DifferentialOperator<DiffOpGradVectorH1<2>>> ());
           additional_evaluators.Set ("Gradboundary", make_shared<T_DifferentialOperator<DiffOpGradBoundaryVectorH1<2>>>());
           additional_evaluators.Set ("dual", make_shared<T_DifferentialOperator<DiffOpDualVectorH1<2,2>>> ());

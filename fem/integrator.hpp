@@ -69,6 +69,9 @@ namespace ngfem
     void DeleteCurveIPs ( void );
 
   public:
+    /// coefficients of a classic (named) integrator, checked when added to a form
+    Array<shared_ptr<CoefficientFunction>> context_coefficients;
+
     /// constructor
     Integrator() throw ();
 
@@ -1373,6 +1376,7 @@ namespace ngfem
       if (!bfi[dim]) 
         throw Exception (string("BFI for dimension") + ToString(dim)+"not available");
       bfi[dim]->SetDefinedOn(definedon);
+      bfi[dim]->SetDefinedOnElements(definedon_element);
       return bfi[dim];
     }
 
@@ -1806,6 +1810,8 @@ namespace ngfem
     {
         is_curve_integrator = lfi->IntegrationAlongCurve();
     }
+    shared_ptr<LinearFormIntegrator> GetLFI () const { return lfi; }
+    int GetComponent () const { return comp; }
 
     VorB VB () const override
     { return lfi->VB(); }
@@ -1888,6 +1894,7 @@ namespace ngfem
       if (!lfi[dim]) 
         throw Exception (string("LFI for dimension") + ToString(dim)+"not available");
       lfi[dim]->SetDefinedOn(definedon);
+      lfi[dim]->SetDefinedOnElements(definedon_element);
       return lfi[dim];
     }
 

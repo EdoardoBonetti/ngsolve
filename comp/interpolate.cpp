@@ -201,6 +201,9 @@ namespace ngcomp
       : T_CoefficientFunction<InterpolationCoefficientFunction>(aopname.has_value() ? afes->GetAdditionalEvaluators()[*aopname]->Dim() : f->Dimension(), f->IsComplex()),
         func(f), fes(afes), bonus_intorder(abonus_intorder), opname(aopname)
     {
+      if (auto eval = fes->GetEvaluator(VOL); eval && eval->Dim() != func->Dimension())
+        throw Exception ("Interpolate: the CoefficientFunction has dimension " + ToString(func->Dimension()) +
+                         ", " + fes->GetClassName() + " needs dimension " + ToString(eval->Dim()));
       if(opname.has_value())
         this->SetDimensions(fes->GetAdditionalEvaluators()[*opname]->Dimensions());
       else
@@ -215,8 +218,7 @@ namespace ngcomp
       auto single_evaluator =  fes->GetEvaluator(vb);
       if (dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator))
         single_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator)->BaseDiffOp();
-      auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator,
-                                              nullptr, nullptr, nullptr, nullptr, nullptr);
+      auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator);
 
       /** Test-Proxy (dual) **/
       auto dual_evaluator = fes->GetAdditionalEvaluators()["dual"];
@@ -228,8 +230,7 @@ namespace ngcomp
       }
       if (dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator))
         dual_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator)->BaseDiffOp();
-      auto dual = make_shared<ProxyFunction>(fes, true, false, dual_evaluator,
-                                             nullptr, nullptr, nullptr, nullptr, nullptr);
+      auto dual = make_shared<ProxyFunction>(fes, true, false, dual_evaluator);
 
       dual_diffop = dual_evaluator;
 
@@ -384,6 +385,35 @@ namespace ngcomp
 
     Array<shared_ptr<CoefficientFunction>> InputCoefficientFunctions() const override
     { return Array<shared_ptr<CoefficientFunction>>({ func }); }
+    bool UsesInputValues() const override { return false; }
+
+    // evaluated on the outer element as an element of fes: same mesh, volume elements
+    void CheckContext (const CFContext & ctx) const override
+    {
+      if (ctx.mesh && ctx.mesh != fes->GetMeshAccess().get())
+        throw Exception ("Interpolate: the space lives on another mesh");
+      if (ctx.EvalVB() != vb)
+        throw Exception ("Interpolate: evaluation on " + ToString(ctx.EvalVB()) + " elements, but the interpolation is defined on " +
+                         ToString(vb) + " elements");
+      auto op = opname.has_value() ? fes->GetAdditionalEvaluators()[*opname] : fes->GetEvaluator(vb);
+      if (!op)
+        throw Exception ("Interpolate: " + fes->GetClassName() + " has no evaluator for " + ToString(vb));
+      if (op->OnlyOnFacets() && !ctx.OnElementFacet())
+        throw Exception ("Interpolate: " + fes->GetClassName() + " cannot be evaluated inside elements");
+    }
+
+    // func is evaluated on the same element, also on its facets (dual shapes)
+    const CFContext * InputContext (const CFContext & ctx, CFContext & buffer) const override
+    {
+      buffer = ctx;
+      buffer.purpose = CFContext::EVALUATE;
+      buffer.element_vb = BND;
+      buffer.skeleton = false;
+      buffer.vb = vb;
+      buffer.trialspace = nullptr;
+      buffer.testspace = nullptr;
+      return &buffer;
+    }
 
     void PrintReport (ostream & ost) const override
     {
@@ -431,6 +461,7 @@ namespace ngcomp
     bool testfunction;
 
     shared_ptr<DifferentialOperator> diffop; // the final evaluation
+    Array<shared_ptr<DifferentialOperator>> inner_ops;  // act on the form's element
     
   public:
     InterpolateDiffOp (shared_ptr<CoefficientFunction> afunc,
@@ -448,8 +479,7 @@ namespace ngcomp
       auto single_evaluator =  fes->GetEvaluator(vb);
       if (dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator))
         single_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator)->BaseDiffOp();
-      auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator,
-                                              nullptr, nullptr, nullptr, nullptr, nullptr);
+      auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator);
 
       /** Test-Proxy (dual) **/
       auto dual_evaluator = fes->GetAdditionalEvaluators()["dual"];
@@ -461,10 +491,8 @@ namespace ngcomp
       }
       if (dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator))
         dual_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator)->BaseDiffOp();
-      auto dual = make_shared<ProxyFunction>(fes, true, false, dual_evaluator,
-                                             nullptr, nullptr, nullptr, nullptr, nullptr);
-      auto dual_tr = make_shared<ProxyFunction>(fes, false, false, dual_evaluator,
-                                             nullptr, nullptr, nullptr, nullptr, nullptr);
+      auto dual = make_shared<ProxyFunction>(fes, true, false, dual_evaluator);
+      auto dual_tr = make_shared<ProxyFunction>(fes, false, false, dual_evaluator);
 
       dual_diffop = dual_evaluator;
 
@@ -474,7 +502,10 @@ namespace ngcomp
       ( [&] (CoefficientFunction & nodecf)
         {
           if (auto proxy = dynamic_cast<ProxyFunction*> (&nodecf))
+            {
               fes_func = proxy->GetFESpace();
+              inner_ops.Append (proxy->Evaluator());
+            }
         });
 
 
@@ -523,7 +554,36 @@ namespace ngcomp
     }
 
 
-    void CheckElement (const FiniteElement& fel) const override { } 
+    bool OnlyOnFacets () const override { return diffop->OnlyOnFacets(); }
+
+    bool DeclaresElementType () const override
+    {
+      for (auto & op : inner_ops)
+        if (!op || !op->DeclaresElementType()) return false;
+      return inner_ops.Size() > 0;
+    }
+    
+    void CheckElement (const FiniteElement& fel) const override
+    {
+      for (auto & op : inner_ops)
+        if (op) op->CheckElement (fel);
+    } 
+
+    // dimensions of the operators acting on the form's element
+    int DimSpace () const override
+    {
+      int d = inner_ops.Size() && inner_ops[0] ? inner_ops[0]->DimSpace() : -1;
+      for (auto & op : inner_ops)
+        if (!op || op->DimSpace() != d) return -1;
+      return d;
+    }
+    int DimElement () const override
+    {
+      int d = inner_ops.Size() && inner_ops[0] ? inner_ops[0]->DimElement() : -1;
+      for (auto & op : inner_ops)
+        if (!op || op->DimElement() != d) return -1;
+      return d;
+    }
     
     void
     CalcMatrix (const FiniteElement & inner_fel,
@@ -1097,6 +1157,13 @@ namespace ngcomp
     return space;
   }
 
+  static shared_ptr<DifferentialOperator> CheckInterpolateDiffOp (shared_ptr<DifferentialOperator> diffop)
+  {
+    if (!diffop)
+      throw Exception ("Interpolate: operator not available for this space");
+    return diffop;
+  }
+
   InterpolateProxy :: InterpolateProxy (shared_ptr<CoefficientFunction> afunc,
                                         shared_ptr<FESpace> aspace,
                                         bool atestfunction,
@@ -1105,7 +1172,7 @@ namespace ngcomp
                                         VorB avb)
     : ProxyFunction( /* aspace */
                     FindProxySpace(afunc), atestfunction, afunc->IsComplex(),
-                    make_shared<InterpolateDiffOp> (afunc, aspace, diffop, abonus_intorder,atestfunction, avb), nullptr, nullptr,
+                    make_shared<InterpolateDiffOp> (afunc, aspace, CheckInterpolateDiffOp(diffop), abonus_intorder,atestfunction, avb), nullptr, nullptr,
                     nullptr, nullptr, nullptr),
       func(afunc), space(aspace), testfunction(atestfunction),
       final_diffop(diffop),
@@ -1122,10 +1189,12 @@ namespace ngcomp
     new_diffop = space->GetFluxEvaluator();
     if (!new_diffop || new_diffop->Name()!=name)
       {
-        auto evaluators = fes->GetAdditionalEvaluators();
+        new_diffop = nullptr;
+        auto evaluators = space->GetAdditionalEvaluators();
         if (evaluators.Used(name))
           new_diffop = evaluators[name];
       }
+    if (!new_diffop) return nullptr;
     
     return make_shared<InterpolateProxy> (func, space, testfunction, new_diffop, bonus_intorder);
   }
@@ -1144,11 +1213,15 @@ namespace ngcomp
   {
     // func->PrintReport(cout);
 
+    if (opname.has_value() && !space->GetAdditionalEvaluators().Used(*opname))
+      throw Exception ("Interpolate: operator '" + *opname + "' not available for " + space->GetClassName());
+
     if (func->IsZeroCF())
       return func;
 
     bool has_trial = false, has_test = false;
     VorB vb = VOL;
+    shared_ptr<FESpace> proxyspace;
 
     func->TraverseDAG
       ( [&] (CoefficientFunction & nodecf)
@@ -1156,21 +1229,20 @@ namespace ngcomp
           
           if (auto proxy = dynamic_cast<ProxyFunction*> (&nodecf))
             {
+              if (proxyspace && proxy->GetFESpace() != proxyspace)
+                throw Exception ("Interpolate: the expression contains trial/test-functions of different spaces");
+              proxyspace = proxy->GetFESpace();
               if (proxy->IsTestFunction())
                 {
                   // if e.g. H1 without Trace is combined with space where Trace is mandatory
-                  if(opname.has_value())
-                    vb = max(proxy->GetAdditionalEvaluator(*opname)->VB(),vb);
-                  else
-                    vb = max(proxy->Evaluator()->VB(),vb);
+                  auto op = opname.has_value() ? proxy->GetAdditionalEvaluator(*opname) : nullptr;
+                  vb = max((op ? op : proxy->Evaluator())->VB(),vb);
                   has_test = true;
                 }
               else
                 {
-                  if(opname.has_value())
-                    vb = max(proxy->GetAdditionalEvaluator(*opname)->VB(),vb);
-                  else
-                    vb = max(proxy->Evaluator()->VB(),vb);
+                  auto op = opname.has_value() ? proxy->GetAdditionalEvaluator(*opname) : nullptr;
+                  vb = max((op ? op : proxy->Evaluator())->VB(),vb);
                   has_trial = true;
                 }
             }

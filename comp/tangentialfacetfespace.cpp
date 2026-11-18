@@ -15,6 +15,14 @@
 
 namespace ngcomp
 {
+  // shape functions live on the facets of the volume element only
+  template <int D>
+  class DiffOpIdTangentialFacet : public DiffOpIdEdge<D>
+  {
+  public:
+    static constexpr bool ONLY_ON_FACETS = true;
+  };
+
 
 
 
@@ -22,6 +30,7 @@ namespace ngcomp
   class DiffOpTangentialComponentHCurl: public DiffOp<DiffOpTangentialComponentHCurl<D> >
   {
   public:
+    using FiniteElementType = HCurlFiniteElement<D>;
   static constexpr int DIM = 1;
   static constexpr int DIM_SPACE = D;
   static constexpr int DIM_ELEMENT = D;
@@ -380,6 +389,8 @@ namespace ngcomp
   {
     type = "tangentialfacet";
     name = "TangentialFacetFESpace";
+    if (ma->GetDimension() == 1)
+      throw Exception("TangentialFacetFESpace is not defined on 1D meshes (a point has no tangent space)");
     DefineNumFlag("relorder");
     DefineDefineFlag("variableorder");
 
@@ -448,12 +459,12 @@ namespace ngcomp
     if (ma->GetDimension() == 2)
       {
         evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundaryEdge<2>>>();
-        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdEdge<2>>>();
+        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdTangentialFacet<2>>>();
       }
     else
       {
         evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdBoundaryEdge<3>>>();
-        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdEdge<3>>>();
+        evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdTangentialFacet<3>>>();
       }
 
     static ConstantCoefficientFunction one(1);

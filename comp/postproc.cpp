@@ -96,10 +96,8 @@ namespace ngcomp
         if (dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator))
           single_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator)->BaseDiffOp();
         
-        auto trial = make_shared<ProxyFunction>(fesflux, false, false, single_evaluator,
-                                                nullptr, nullptr, nullptr, nullptr, nullptr);
-        auto test  = make_shared<ProxyFunction>(fesflux, true, false, single_evaluator,
-                                                nullptr, nullptr, nullptr, nullptr, nullptr);
+        auto trial = make_shared<ProxyFunction>(fesflux, false, false, single_evaluator);
+        auto test  = make_shared<ProxyFunction>(fesflux, true, false, single_evaluator);
         fluxbli = make_shared<SymbolicBilinearFormIntegrator> (InnerProduct(trial,test), vb, VOL);
         single_fluxbli = fluxbli;
         // throw Exception ("no integrator available");
@@ -428,6 +426,13 @@ namespace ngcomp
     auto fes = u.GetFESpace();
     shared_ptr<MeshAccess> ma = fes->GetMeshAccess(); 
     int dim   = fes->GetDimension();
+    fes->CheckUpToDate();
+    if (u.GetLevelUpdated() < ma->GetNLevels())
+      throw Exception ("GridFunction is not up to date with its mesh (refined without Update)");
+    if (reg && reg->Mesh() != ma)
+      throw Exception ("Set: definedon is a region of another mesh");
+    // dual shapes evaluate coef also on element facets
+    CheckContext (*coef, MakeCFContext (*ma, CFContext::EVALUATE, vb, dualdiffop ? BND : VOL, false, fes->IsComplex()));
     PushStatus("setvalues");
 
     Array<int> cnti(fes->GetNDof());
@@ -445,12 +450,11 @@ namespace ngcomp
 
 	/** Trial-Proxy **/
         if (!fes->GetEvaluator(vb))
-          throw Exception(fes->GetClassName()+string(" does not have an evaluator for ")+ToString(vb)+string("!"));
+          throw Exception(fes->GetClassName()+string(" does not have an evaluator for ")+ToString(vb)+string(" elements, give the region by definedon"));
         auto single_evaluator =  fes->GetEvaluator(vb);
         if (dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator))
           single_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator)->BaseDiffOp();
-        auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator,
-                                                nullptr, nullptr, nullptr, nullptr, nullptr);
+        auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator);
 
 	/** Test-Proxy (dual) **/
 	auto dual_evaluator = fes->GetAdditionalEvaluators()["dual"];
@@ -465,8 +469,7 @@ namespace ngcomp
 	}
         if (dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator))
           single_dual_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(dual_evaluator)->BaseDiffOp();
-	auto dual = make_shared<ProxyFunction>(fes, true, false, single_dual_evaluator,
-					       nullptr, nullptr, nullptr, nullptr, nullptr);
+	auto dual = make_shared<ProxyFunction>(fes, true, false, single_dual_evaluator);
         /** Set up integrators - may need integrators for multiple node-types **/
         Array<shared_ptr<BilinearFormIntegrator>> bli;
         Array<shared_ptr<BilinearFormIntegrator>> single_bli;
@@ -490,6 +493,9 @@ namespace ngcomp
          
 	if ( !bli.Size() )
 	  { throw Exception("Error in SetValues: No dual shape Integrators!"); }
+        // the operators of the space act where the dual shapes live
+        for (auto & bfi : bli)
+          CheckIntegratorContext (*bfi, CFContext::BILINEAR, fes, fes, true);
 
         int dimflux = dual_evaluator->Dim();
         
@@ -677,6 +683,10 @@ namespace ngcomp
       {
         if (!diffop)
           diffop = fes->GetEvaluator(vb).get();
+        // the element-wise projection evaluates the space's operator inside the elements
+        if (diffop && diffop->OnlyOnFacets())
+          throw Exception (fes->GetClassName() + " can not be set by an element-wise projection on " + ToString(vb) +
+                           " elements, use Set(..., dual=True)");
         shared_ptr<BilinearFormIntegrator> bli = fes->GetIntegrator(vb);
         shared_ptr<BilinearFormIntegrator> single_bli = bli;
         if (dynamic_pointer_cast<BlockBilinearFormIntegrator> (single_bli))
@@ -686,15 +696,13 @@ namespace ngcomp
           {
             cout << IM(5) << "make a symbolic integrator for interpolation" << endl;
             if (!fes->GetEvaluator(vb))
-              throw Exception(fes->GetClassName()+string(" does not have an evaluator for ")+ToString(vb)+string("!"));
+              throw Exception(fes->GetClassName()+string(" does not have an evaluator for ")+ToString(vb)+string(" elements, give the region by definedon"));
             auto single_evaluator =  fes->GetEvaluator(vb);
             if (dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator))
               single_evaluator = dynamic_pointer_cast<BlockDifferentialOperator>(single_evaluator)->BaseDiffOp();
         
-            auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator,
-                                                    nullptr, nullptr, nullptr, nullptr, nullptr);
-            auto test  = make_shared<ProxyFunction>(fes, true, false, single_evaluator,
-                                                    nullptr, nullptr, nullptr, nullptr, nullptr);
+            auto trial = make_shared<ProxyFunction>(fes, false, false, single_evaluator);
+            auto test  = make_shared<ProxyFunction>(fes, true, false, single_evaluator);
             bli = make_shared<SymbolicBilinearFormIntegrator> (InnerProduct(trial,test), vb, VOL);
           
             single_bli = bli;
@@ -1530,6 +1538,16 @@ namespace ngfem
   TSCAL Integral :: T_Integrate (const ngcomp::MeshAccess & ma,
                                FlatVector<TSCAL> element_wise)
   {
+    // ds(skeleton=True) is integrated over the boundary elements
+    bool skeleton = dx.skeleton && dx.vb != BND;
+    int eldim = ma.GetDimension() - int(skeleton ? VOL : dx.vb);
+    if (dx.element_vb != VOL && int(dx.element_vb) > eldim)
+      throw Exception ("Integrate: element_vb = " + ToString(dx.element_vb) + " on elements of dimension " +
+                       ToString(eldim) + ": the elements have no such sub-entities");
+    CheckContext (*cf, MakeCFContext (ma, CFContext::EVALUATE, dx.vb, dx.element_vb, skeleton));
+    if (dx.deformation)
+      CheckDeformation (*dx.deformation, ma);
+    
     LocalHeap glh(10000000, "integrate-lh");
     bool use_simd = true;
     TSCAL sum = 0.0;
@@ -1547,6 +1565,13 @@ namespace ngfem
             defon = reg.Mask();
           }
       }
+    // elements of dx.vb are tested by region index and element number
+    if (defon.Size() && defon.Size() < ma.GetNRegions(dx.vb))
+      throw Exception ("Integrate: definedon has " + ToString(defon.Size()) + " entries, the mesh has " +
+                       ToString(ma.GetNRegions(dx.vb)) + " " + ToString(dx.vb) + " regions");
+    if (dx.definedonelements && dx.definedonelements->Size() < ma.GetNE(dx.vb))
+      throw Exception ("Integrate: definedonelements has size " + ToString(dx.definedonelements->Size()) +
+                       ", the mesh has " + ToString(ma.GetNE(dx.vb)) + " " + ToString(dx.vb) + " elements");
 
     constexpr int max_element_type = std::max(element_types);
     std::array<IntegrationRule*, max_element_type+1> user_ir;

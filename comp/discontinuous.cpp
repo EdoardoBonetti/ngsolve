@@ -20,14 +20,18 @@ namespace ngcomp {
 
     for (VorB vorb : {VOL,BND,BBND})
     {
-      evaluator[vorb] = space->GetEvaluator(vorb);
-      flux_evaluator[vorb] = space->GetFluxEvaluator(vorb);
+      // elements of other VorB are dummies: only the evaluators of vb have a matching element family
+      if (vorb == vb)
+        {
+          evaluator[vorb] = space->GetEvaluator(vorb);
+          flux_evaluator[vorb] = space->GetFluxEvaluator(vorb);
+        }
       integrator[vorb] = space->GetIntegrator(vorb);
     }    
     iscomplex = space->IsComplex();
     needs_transform_vec = space->NeedsTransformVec();
     for(auto vb : Range(4))
-      definedon[vb] = space->DefinedOn(VorB(vb));
+      definedon_region.Mask(VorB(vb)) = space->DefinedOn(VorB(vb));
     /*
       // not yet implemented ...
       if (space->LowOrderFESpacePtr() && false)
