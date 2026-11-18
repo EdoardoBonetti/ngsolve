@@ -288,7 +288,7 @@ Block colouring split (whole run): sort 0.41 s, block dofs 0.57–0.60 s, greedy
 
 Matrices exact (incremental vs. full assembly: max rel. diff 1.3e-15 on every level, same as before). After both
 changes netgen's bisection and topology rebuild (≈ 25 s) are 88 % of `Refine`; the remaining 3.4 s of the fes signal
-are the dof tables, free dofs and the update of the GridFunctions. Incremental block colouring (only the blocks of new
+(dof tables, free dofs, GridFunction updates, ...) are not split further. Incremental block colouring (only the blocks of new
 elements) is not done: the colouring costs 1 s over all 45 levels, about 4 % of what netgen takes on the same levels.
 
 ## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
