@@ -181,7 +181,7 @@ namespace ngmg
     virtual ~EdgeProlongation() { ; }
   
     ///
-    virtual void Update (const FESpace & fes) override { ; }
+    virtual void Update (const FESpace & fes) override { Prolongation::Update (fes); }
 
     ///
     virtual shared_ptr<SparseMatrix< double >> CreateProlongationMatrix( int finelevel ) const override;

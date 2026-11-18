@@ -764,7 +764,7 @@ namespace ngcomp
     
     virtual ~EdgeP1Prolongation() { }
   
-    virtual void Update (const FESpace & fes) { ; }
+    virtual void Update (const FESpace & fes) { Prolongation::Update (fes); }
     virtual shared_ptr<SparseMatrix< double >> CreateProlongationMatrix( int finelevel ) const
     { return nullptr; }
 
