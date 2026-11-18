@@ -1,13 +1,14 @@
 {
  "schema": "summary/1",
  "name": "lazy_block_coloring_refine_tensor",
- "purpose": "per-level mesh.Refine cost with autoupdate spaces, before/after lazy + parallel block colouring",
+ "purpose": "per-level mesh.Refine cost with autoupdate spaces: before, with lazy + parallel block colouring (lazy, lazy2), and with lazy element colouring on top (lazyel, lazyel2)",
  "setup": "3D graded bisection hierarchy, 45 levels, 947364 tets and 164481 dofs at the end, ~25k tets changed per level; autoupdate H1 P1 (assembled every level, twice) + autoupdate L2 P0 (never assembled); fes.Update() once more per level; 8 threads",
  "machine": "tensor",
  "threads": 8,
  "builds": {
   "before": "6.2.2608-456-g20e64c748 (~/ngsuite/install)",
-  "after": "20e64c748 + this branch's commit (~/ngsuite/install-lazy, 6.2.2608-458)"
+  "after": "20e64c748 + 5d9af5ffd (~/ngsuite/install-lazy, 6.2.2608-458)",
+  "after_el": "20e64c748 + 5d9af5ffd + 3ed029ed4 (~/ngsuite/install-lazy, 6.2.2608-459)"
  },
  "runs": {
   "before": {
@@ -79,6 +80,49 @@
    ],
    "max_rel_diff": 1.2640982427444902e-15,
    "ndof": 164481
+  },
+  "lazyel": {
+   "t_refine": 28.711,
+   "t_refine_netgen": 25.195,
+   "t_refine_topology": 19.022,
+   "t_refine_fes_signal": 3.5,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 0.322,
+   "t_full": 7.536,
+   "t_native": 3.357,
+   "coloring_whole_run": 1.057,
+   "wall_s": 169.949,
+   "peak_gb": 1.228,
+   "load_avg": [
+    18.8,
+    8.48,
+    4.19
+   ],
+   "max_rel_diff": 1.285718857868177e-15,
+   "ndof": 164481,
+   "note": "first run of this build: cold JIT cache outside the timed run (wrapper wall 267 s)"
+  },
+  "lazyel2": {
+   "t_refine": 28.422,
+   "t_refine_netgen": 25.001,
+   "t_refine_topology": 18.596,
+   "t_refine_fes_signal": 3.408,
+   "t_refine_coloring": 0.0,
+   "t_fes_update": 0.318,
+   "t_full": 7.376,
+   "t_native": 3.527,
+   "coloring_whole_run": 1.062,
+   "wall_s": 171.817,
+   "peak_gb": 1.12,
+   "load_avg": [
+    24.0,
+    16.04,
+    7.98
+   ],
+   "max_rel_diff": 1.2462101984778238e-15,
+   "ndof": 164481,
+   "element_coloring_whole_run": 0.0,
+   "note": "the 'FESpace - element coloring' timer was never registered: no element coloring was built in the run"
   }
  }
 }
