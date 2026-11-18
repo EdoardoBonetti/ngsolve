@@ -2,9 +2,10 @@
 accept every refined level for the spaces with their own prolongation class.
 
 The Python bindings check finelevel against Prolongation::LevelDofs. Its table is filled by the base
-Prolongation::Update, which several subclasses (high-order H1, HDiv, HCurl, L2, facet spaces) did not
-call, so every level was rejected with "finelevel 1 out of range". A space created on an already
+Prolongation::Update, which several subclasses (high-order H1, HDiv, HCurl, L2, facet, compound spaces)
+did not call, so every level was rejected with "finelevel 1 out of range". A space created on an already
 refined mesh must use the mesh level numbering as well.
+Operator(level) takes its size from the same table (GetNDofLevel no longer has to be overloaded).
 Correct: no IndexError, and LevelDofs(level) has the number of dofs the space had on that level.
 """
 import pytest
