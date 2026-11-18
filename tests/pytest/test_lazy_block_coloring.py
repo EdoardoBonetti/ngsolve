@@ -1,8 +1,10 @@
-"""test_lazy_block_coloring: the element blocks and their colouring (used by the parallel assembly) are built on
-first use after FinalizeUpdate, not in it.
+"""test_lazy_block_coloring: the element colourings and the element blocks with their colouring (used by the parallel
+assembly) are built on first use after FinalizeUpdate, not in it.
 
 Checks:
-- a space that is never assembled builds no block colouring, also across mesh.Refine (autoupdate);
+- a space that is never assembled builds no block colouring and no element colouring, also across mesh.Refine
+  (autoupdate);
+- boundary terms (no blocks, element colouring) after Refine equal those of a fresh space;
 - the first assembly builds it once, a second assembly reuses it;
 - after Refine an autoupdate space is coloured again on its next assembly: the matrix equals the one of a space
   created fresh on the refined mesh, and u^T A u equals the integral computed without any colouring;
@@ -14,12 +16,13 @@ from ngsolve import *
 from netgen.csg import unit_cube
 
 TIMER = "FESpace - block coloring"
+ELTIMER = "FESpace - element coloring"
 
 
-def coloring_time():
-    """accumulated time of the block colouring timer (NGSolve timers do not record counts); changes iff it ran"""
+def coloring_time(name=TIMER):
+    """accumulated time of a colouring timer (NGSolve timers do not record counts); changes iff it ran"""
     for t in Timers():
-        if t["name"] == TIMER:
+        if t["name"] == name:
             return t["time"]
     return 0.0
 
@@ -75,9 +78,10 @@ def mesh():
 def test_unassembled_space_pays_nothing(mesh):
     fes = H1(mesh, order=2, autoupdate=True)
     p0 = L2(mesh, order=0, autoupdate=True)
-    c0 = coloring_time()
+    c0, e0 = coloring_time(), coloring_time(ELTIMER)
     refine_corner(mesh, 3)
     assert coloring_time() == c0, "Refine (fes autoupdate) built a block colouring"
+    assert coloring_time(ELTIMER) == e0, "Refine (fes autoupdate) built an element colouring"
     assemble(fes)
     c1 = coloring_time()
     assert c1 > c0, "the first parallel assembly did not build the block colouring"
@@ -123,3 +127,27 @@ def test_space_update_without_refine(mesh):
     B = assemble(fes)
     assert coloring_time() > c0
     assert mat_diff(A, B) < 1e-13
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_boundary_terms_after_refine(mesh, parallel):
+    """boundary integrals use the element colouring of BND (there are no boundary blocks)"""
+    fes = H1(mesh, order=2, autoupdate=True)
+
+    def form(V):
+        u, v = V.TnT()
+        a = BilinearForm(V)
+        a += grad(u) * grad(v) * dx + (1 + x) * u * v * ds
+        if parallel:
+            with TaskManager():
+                a.Assemble()
+        else:
+            a.Assemble()
+        return a.mat
+
+    form(fes)
+    for level in range(2):
+        refine_corner(mesh, 1)
+        A = form(fes)
+        B = form(H1(mesh, order=2))
+        assert mat_diff(A, B) < 1e-13, f"level {level}: matrix with boundary term differs from a fresh space"

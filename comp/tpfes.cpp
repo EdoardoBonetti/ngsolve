@@ -240,9 +240,10 @@ namespace ngcomp
       fes->FinalizeUpdate();
     FESpace::FinalizeUpdate();
     ClearElementBlocks();   // blocks are for mesh elements
-    element_coloring[VOL] = Table<int>(nel,1);
+    Table<int> coloring(nel,1);
     for (int i : Range(nel))
-      element_coloring[VOL][i][0] = i;
+      coloring[i][0] = i;
+    SetElementColoring (VOL, std::move(coloring));
   }
 
   void TPHighOrderFESpace::Update()

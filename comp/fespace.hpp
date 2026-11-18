@@ -234,7 +234,13 @@ ANY                  1 1 1 1 | 15
     Array<int> directelementclusters;
 
     
-    Table<int> element_coloring[4];
+    // element colorings, built on first use (ElementColoring), not in FinalizeUpdate
+    mutable Table<int> element_coloring[4];
+    mutable std::atomic<int> coloring_state[4] = { 0, 0, 0, 0 };   // BLOCKS_NONE / _PENDING / _BUILT
+    mutable std::mutex coloring_mutex;
+    void BuildElementColoring (VorB vb) const;
+    /// set the element coloring explicitly (for elements that are not mesh elements)
+    void SetElementColoring (VorB vb, Table<int> && coloring);
     // locality-preserving: blocks of elements sorted by min vertex, blocks colored.
     // Built on first use (ElementBlocks / BlockColoring), not in FinalizeUpdate:
     // a space that is never assembled (e.g. an autoupdate space under mesh.Refine) never pays for it.
@@ -309,8 +315,8 @@ ANY                  1 1 1 1 | 15
     /// throws if the mesh was refined after the last update
     void CheckUpToDate() const;
 
-    const Table<int> & ElementColoring(VorB vb = VOL) const 
-    { return element_coloring[vb]; }
+    /// element coloring (elements of one color share no dof), built on the first call after FinalizeUpdate
+    const Table<int> & ElementColoring(VorB vb = VOL) const;
     /// blocks of elements and their coloring, built on the first call after FinalizeUpdate
     const Table<int> & ElementBlocks(VorB vb = VOL) const;
     const Table<int> & BlockColoring(VorB vb = VOL) const;
