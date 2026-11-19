@@ -2465,6 +2465,131 @@ shared_ptr<BaseMatrix> CreateSparseMatrixInverse(shared_ptr<const BaseSparseMatr
     tblockmat.AddFlops (bheight*bwidth*this->NZE());
   }
 
+  template <class TM>
+  shared_ptr<SparseMatrix<TM>>
+  ReplaceRows (const SparseMatrix<TM> & mat, size_t newheight, size_t newwidth,
+               FlatArray<int> rows, FlatTable<int> cols, FlatTable<TM> vals)
+  {
+    static Timer t("SparseMatrix::ReplaceRows"); RegionTimer reg(t);
+    static Timer talloc("SparseMatrix::ReplaceRows alloc");
+    static Timer tcopy("SparseMatrix::ReplaceRows copy");
+
+    size_t oldh = mat.Height();
+    size_t nrows = rows.Size();
+    if (newheight < oldh || newwidth < mat.Width())
+      throw Exception ("ReplaceRows: the new size " + ToString(newheight) + " x " + ToString(newwidth) +
+                       " is smaller than the old size " + ToString(oldh) + " x " + ToString(mat.Width()) +
+                       ": rows and columns can only be appended");
+    if (cols.Size() != nrows || vals.Size() != nrows)
+      throw Exception ("ReplaceRows: " + ToString(nrows) + " rows, but " + ToString(cols.Size()) +
+                       " column lists and " + ToString(vals.Size()) + " value lists");
+
+    bool symmetric = false;
+    if constexpr (ngbla::Height<TM>() == ngbla::Width<TM>())
+      symmetric = dynamic_cast<const SparseMatrixSymmetric<TM>*> (&mat) != nullptr;
+
+    // checks, O(listed entries); the first violating position is reported
+    auto row_ok = [&] (size_t k)
+    {
+      if (rows[k] < 0 || size_t(rows[k]) >= newheight || (k > 0 && rows[k] <= rows[k-1])) return false;
+      auto c = cols[k];
+      if (c.Size() != vals[k].Size()) return false;
+      for (size_t j = 0; j < c.Size(); j++)
+        if (c[j] < 0 || size_t(c[j]) >= newwidth || (j > 0 && c[j] <= c[j-1]) || (symmetric && c[j] > rows[k]))
+          return false;
+      return true;
+    };
+    std::atomic<size_t> firstbad = nrows;
+    ParallelForRange (nrows, [&] (IntRange r)
+      {
+        for (auto k : r)
+          if (!row_ok(k))
+            {
+              size_t prev = firstbad.load();
+              while (k < prev && !firstbad.compare_exchange_weak(prev, k)) ;
+              break;
+            }
+      });
+    if (size_t k = firstbad.load(); k < nrows)
+      throw Exception ("ReplaceRows: listed row " + ToString(k) + " (row number " + ToString(rows[k]) + ", " +
+                       ToString(cols[k].Size()) + " columns, " + ToString(vals[k].Size()) + " values) is invalid. "
+                       "Rows must be sorted, unique and < " + ToString(newheight) + "; the columns of a row sorted, "
+                       "unique and < " + ToString(newwidth) +
+                       (symmetric ? string(" and <= the row (symmetric storage)") : string("")) +
+                       "; one value per column");
+
+    FlatArray<size_t> ofirst = mat.GetFirstArray();
+    FlatArray<int> ocol = mat.GetColIndices();
+    FlatVector<TM> oval = mat.GetValues();
+
+    talloc.Start();
+    Array<int> cnt(newheight);
+    ParallelForRange (newheight, [&] (IntRange r)
+      {
+        for (auto i : r)
+          cnt[i] = (i < oldh) ? int(ofirst[i+1]-ofirst[i]) : 0;
+      });
+    for (size_t k = 0; k < nrows; k++)
+      cnt[rows[k]] = cols[k].Size();
+
+    shared_ptr<SparseMatrix<TM>> res;
+    if constexpr (ngbla::Height<TM>() == ngbla::Width<TM>())
+      if (symmetric)
+        res = make_shared<SparseMatrixSymmetric<TM>> (cnt);
+    if (!res)
+      res = make_shared<SparseMatrix<TM>> (cnt, newwidth);
+    talloc.Stop();
+
+    res->CopyVectorScalar (mat);
+    res->SetHermitian (mat.IsHermitian());
+    res->SetSPD (mat.IsSPD());
+    res->SetInverseFlags (mat.GetInverseFlags());
+
+    RegionTimer rcopy(tcopy);
+    FlatArray<size_t> nfirst = res->GetFirstArray();
+    FlatArray<int> ncol = res->GetColIndices();
+    FlatVector<TM> nval = res->GetValues();
+    ParallelForRange (newheight, [&] (IntRange r)
+      {
+        size_t i = r.First(), end = r.Next();
+        // first listed row >= i
+        size_t k = std::lower_bound (rows.begin(), rows.end(), int(i)) - rows.begin();
+        while (i < end)
+          {
+            size_t next = (k < nrows) ? min(size_t(rows[k]), end) : end;
+            // copied block [i, next): contiguous in the old and in the new matrix
+            size_t hi = min(next, oldh);
+            if (hi > i)
+              {
+                size_t a = ofirst[i], b = ofirst[hi], na = nfirst[i];
+                std::copy (ocol.Data()+a, ocol.Data()+b, ncol.Data()+na);
+                std::copy (oval.Data()+a, oval.Data()+b, nval.Data()+na);
+              }
+            i = next;
+            if (k < nrows && i < end && size_t(rows[k]) == i)
+              {
+                size_t na = nfirst[i];
+                auto c = cols[k];
+                auto v = vals[k];
+                for (size_t j = 0; j < c.Size(); j++)
+                  {
+                    ncol[na+j] = c[j];
+                    nval[na+j] = v[j];
+                  }
+                k++; i++;
+              }
+          }
+      }, TasksPerThread(4));
+    return res;
+  }
+
+  template shared_ptr<SparseMatrix<double>>
+  ReplaceRows (const SparseMatrix<double> &, size_t, size_t, FlatArray<int>, FlatTable<int>, FlatTable<double>);
+  template shared_ptr<SparseMatrix<Complex>>
+  ReplaceRows (const SparseMatrix<Complex> &, size_t, size_t, FlatArray<int>, FlatTable<int>, FlatTable<Complex>);
+  template shared_ptr<SparseMatrix<float>>
+  ReplaceRows (const SparseMatrix<float> &, size_t, size_t, FlatArray<int>, FlatTable<int>, FlatTable<float>);
+
   template class SparseBlockMatrix<double>;
   template class SparseBlockMatrix<Complex>;
   

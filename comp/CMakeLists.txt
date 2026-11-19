@@ -2,7 +2,7 @@ include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library( ngcomp ${NGS_LIB_TYPE}
         ${ngcomp_object_libs}
-        bilinearform.cpp facetfespace.cpp fespace.cpp 
+        bilinearform.cpp incremental_assembly.cpp facetfespace.cpp fespace.cpp 
         gridfunction.cpp h1hofespace.cpp hcurlfes.cpp hcurlhofespace.cpp 
         hdivfes.cpp hdivhofespace.cpp hdivhosurfacefespace.cpp l2hofespace.cpp     
         linearform.cpp meshaccess.cpp ngsobject.cpp postproc.cpp	     

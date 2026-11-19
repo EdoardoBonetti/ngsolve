@@ -3611,6 +3611,134 @@ integrator : ngsolve.fem.BFI
     .def_property_readonly("loform", [](shared_ptr<BilinearForm> self) 
 			   { return self->GetLowOrderBilinearForm(); })
     
+    .def("AssembleIncremental", [](shared_ptr<BilinearForm> self, py::object changed, bool check_coefficients)
+         {
+           if (self->NonAssemble())
+             throw Exception ("AssembleIncremental: the form is nonassemble");
+           Array<int> ch;
+           bool have = !changed.is_none();
+           if (have)
+             {
+               auto arr = py::array_t<int, py::array::c_style | py::array::forcecast>::ensure(changed);
+               if (!arr || arr.ndim() != 1)
+                 throw py::type_error ("AssembleIncremental: changed must be a 1-D array of element numbers");
+               ch.SetSize (arr.size());
+               for (size_t i = 0; i < ch.Size(); i++) ch[i] = arr.data()[i];
+             }
+           {
+             py::gil_scoped_release release;
+             if (have)
+               self->AssembleIncremental (lhp.GetLH(), FlatArray<int>(ch), check_coefficients);
+             else
+               self->AssembleIncremental (lhp.GetLH(), nullopt, check_coefficients);
+           }
+           return self;
+         }, py::arg("changed")=py::none(), py::arg("check_coefficients")=true, docu_string(R"raw_string(
+Bring the matrix up to date after one mesh refinement, at a cost of O(#changed elements) plus one copy of
+the unchanged rows.
+
+The rows of the dofs of the changed elements are rebuilt from the element matrices of every element
+touching them (computed fresh); every other row is copied from the previous matrix. The result equals
+a full assembly (up to the summation order) with the same sparsity pattern, provided the integrands
+did not change since the last call and the dofs of unchanged elements keep their numbers (scalar H1
+of order 1 under netgen's bisection).
+
+Falls back to a full assembly on the first call, after more than one refinement, and for forms and
+spaces it does not support yet; `incremental_info` says what was done and why.
+
+Parameters:
+
+changed : array of int, optional
+  elements of the current mesh whose element matrix is new. Default: from netgen's parent array (the
+  elements appended by the last refinement and the slots they were bisected from).
+
+check_coefficients : bool
+  fall back to a full assembly when an integrand holds a GridFunction or a Parameter. Pass False when
+  their values on the unchanged elements did not change (e.g. a piecewise constant L2 coefficient
+  prolongated by the refinement).
+)raw_string"))
+
+    .def_property_readonly("incremental_info", [](shared_ptr<BilinearForm> self)
+         {
+           auto & info = self->GetIncrementalInfo();
+           py::dict d;
+           d["incremental"] = info.incremental;
+           d["reason"] = info.reason;
+           d["changed"] = info.changed;
+           d["ring"] = info.ring;
+           d["touched_rows"] = info.touched_rows;
+           d["entries"] = info.entries;
+           d["t_identify"] = info.t_identify;
+           d["t_elmats"] = info.t_elmats;
+           d["t_rows"] = info.t_rows;
+           d["t_matrix"] = info.t_matrix;
+           d["t_total"] = info.t_total;
+           return d;
+         }, "what the last AssembleIncremental did: incremental or full (with the reason), counts and wall times (s)")
+
+    .def("IncrementalAssemblyUnsupported", [](shared_ptr<BilinearForm> self, bool check_coefficients)
+         { return self->IncrementalAssemblyUnsupported(check_coefficients); },
+         py::arg("check_coefficients")=true,
+         "why this form and space cannot be assembled incrementally ('' if they can)")
+
+    .def("ElementMatricesCOO", [](shared_ptr<BilinearForm> self, py::object elements, VorB vb) -> py::object
+         {
+           auto arr = py::array_t<int, py::array::c_style | py::array::forcecast>::ensure(elements);
+           if (!arr || arr.ndim() != 1)
+             throw py::type_error ("ElementMatricesCOO: elements must be a 1-D array of element numbers");
+           Array<int> els(arr.size());
+           auto ma = self->GetMeshAccess();
+           for (size_t i = 0; i < els.Size(); i++)
+             {
+               els[i] = arr.data()[i];
+               if (els[i] < 0 || size_t(els[i]) >= ma->GetNE(vb))
+                 throw py::index_error ("ElementMatricesCOO: element " + ToString(els[i]) + " out of range");
+             }
+           auto run = [&] (auto * sbf) -> py::object
+             {
+               typedef typename std::remove_pointer_t<decltype(sbf)>::TSCAL_ SCAL;
+               auto fes = self->GetFESpace();
+               Array<size_t> off(els.Size()+1);
+               Array<int> nd(els.Size());
+               {
+                 py::gil_scoped_release release;
+                 ParallelForRange (els.Size(), [&] (IntRange r)
+                   {
+                     Array<DofId> dnums;
+                     for (auto i : r) { fes->GetDofNrs (ElementId(vb, els[i]), dnums); nd[i] = dnums.Size(); }
+                   });
+               }
+               off[0] = 0;
+               for (size_t i = 0; i < els.Size(); i++) off[i+1] = off[i] + size_t(nd[i])*nd[i];
+               Array<int> ri(off.Last()), ci(off.Last());
+               Vector<SCAL> vals(off.Last());
+               ri = 0; ci = 0; vals = SCAL(0);
+               {
+                 py::gil_scoped_release release;
+                 sbf->CalcElementMatrices (vb, els, lhp.GetLH(),
+                   [&] (size_t i, FlatArray<DofId> dnums, FlatMatrix<SCAL> elmat, LocalHeap &)
+                   {
+                     if (dnums.Size() != size_t(nd[i]) || elmat.Height() != dnums.Size())
+                       throw Exception ("ElementMatricesCOO: vector-valued spaces are not supported");
+                     size_t o = off[i];
+                     for (size_t a = 0; a < dnums.Size(); a++)
+                       for (size_t b = 0; b < dnums.Size(); b++, o++)
+                         {
+                           ri[o] = dnums[a]; ci[o] = dnums[b]; vals[o] = elmat(a, b);
+                         }
+                   });
+               }
+               return py::make_tuple (std::move(ri), std::move(ci), std::move(vals));
+             };
+           if (auto sbf = dynamic_pointer_cast<S_BilinearForm<double>> (self)) return run (sbf.get());
+           if (auto sbf = dynamic_pointer_cast<S_BilinearForm<Complex>> (self)) return run (sbf.get());
+           throw Exception ("ElementMatricesCOO: only double and complex forms");
+         }, py::arg("elements"), py::arg("vb")=VOL, docu_string(R"raw_string(
+Element matrices of a list of elements as COO arrays (rows, cols, values; dofs x dofs entries per element,
+in the order of the list), computed with the form's integrators, threaded over the list only. Entries of
+non-regular dofs keep their (negative) numbers. Elements without an integrator give zeros.
+)raw_string"))
+
     .def("Assemble", [](shared_ptr<BilinearForm> self, bool reallocate)
          {
            // self->ReAssemble(glh,reallocate);

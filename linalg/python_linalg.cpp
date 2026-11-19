@@ -310,6 +310,40 @@ row i of the result is row rows[i] of A, column j is column cols[j] of A. Column
 rows may repeat. Only stored entries are copied (the block's sparsity pattern, stored zeros included).
 )raw_string")
 
+    .def("ReplaceRows", [] (shared_ptr<SparseMatrix<T>> self, size_t height, size_t width,
+                            py::array_t<int, py::array::c_style | py::array::forcecast> rows,
+                            py::array_t<size_t, py::array::c_style | py::array::forcecast> rowptr,
+                            py::array_t<int, py::array::c_style | py::array::forcecast> cols,
+                            py::array vals) -> shared_ptr<SparseMatrix<T>>
+         {
+           if constexpr (std::is_same_v<T,double> || std::is_same_v<T,Complex> || std::is_same_v<T,float>)
+             {
+               auto cvals = py::array_t<T, py::array::c_style | py::array::forcecast>::ensure(vals);
+               if (!cvals) throw py::type_error("ReplaceRows: vals must convert to the matrix scalar");
+               size_t k = rows.size();
+               PyCheckSize(rowptr.size(), k+1, "rowptr length (len(rows)+1)");
+               const size_t * pp = rowptr.data();
+               if (pp[0] != 0 || pp[k] != size_t(cols.size()) || size_t(cvals.size()) != size_t(cols.size()))
+                 throw py::value_error("ReplaceRows: rowptr must start at 0 and end at len(cols) == len(vals)");
+               for (size_t i = 0; i < k; i++)
+                 if (pp[i+1] < pp[i]) throw py::value_error("ReplaceRows: rowptr must be non-decreasing");
+               FlatArray<int> frows(k, const_cast<int*>(rows.data()));
+               FlatTable<int> fcols(k, const_cast<size_t*>(pp), const_cast<int*>(cols.data()));
+               FlatTable<T> fvals(k, const_cast<size_t*>(pp), const_cast<T*>(cvals.data()));
+               py::gil_scoped_release release;
+               return ReplaceRows (*self, height, width, frows, fcols, fvals);
+             }
+           else
+             throw Exception ("ReplaceRows from Python: only scalar entries");
+         }, py::arg("height"), py::arg("width"), py::arg("rows"), py::arg("rowptr"), py::arg("cols"), py::arg("vals"),
+         R"raw_string(
+Return a new matrix of size height x width whose rows `rows` (sorted, unique) are replaced by CSR data
+(row rows[k] holds cols[rowptr[k]:rowptr[k+1]], sorted and unique, with the values vals[...]); every other
+row is copied from this matrix in contiguous blocks. Rows beyond the old height that are not listed are empty.
+height and width must not shrink. A SparseMatrixSymmetric stays symmetric (columns <= row).
+Cost: O(height) + one memcpy of the copied entries + O(listed entries); used by incremental assembly.
+)raw_string")
+
     .def("__matmul__", [] (const SparseMatrix<double> & a, const SparseMatrix<double> & b)
          {
            return MatMult(a,b);
