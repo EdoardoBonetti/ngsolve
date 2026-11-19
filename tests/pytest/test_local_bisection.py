@@ -140,7 +140,7 @@ def test_local_equals_full(case):
 def test_local_path_is_used():
     """the local path really runs (not a silent fallback): its timer counts the calls"""
     os.environ.pop("NETGEN_BISECT_FULL", None)
-    mesh = structured(3)
+    mesh = structured(4)
     def count():
         return sum(t["counts"] for t in ngsolve.Timers() if t["name"] == "Bisect local")
     before = count()
