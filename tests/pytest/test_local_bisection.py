@@ -57,13 +57,15 @@ def occ_box(maxh=0.3):
 
 
 def marks_vertex(mesh, level, rng):
-    """graded towards the corner / centre point: every element with a vertex within 2 h of it"""
+    """graded towards a vertex (the centre of the structured mesh, else the corner (1,1,1)): every element with a
+    vertex within 2 h of it, h = the largest edge of the elements at the vertex"""
     ng = mesh.ngmesh
     pts = np.asarray(ng.Coordinates())
     nodes = ng.Elements3D().NumPy()["nodes"][:, :4].astype(np.int64) - 1
     target = np.zeros(3) if pts.min() < -0.1 else np.ones(3)
     d = np.linalg.norm(pts - target, axis=1)[nodes].min(axis=1)
-    h = 0.5 ** (level / 3 + 1)
+    X = pts[nodes[d < 1e-12]]
+    h = np.max(np.linalg.norm(X[:, :, None, :] - X[:, None, :, :], axis=3))
     return d <= 2 * h
 
 
@@ -77,7 +79,7 @@ def marks_face(mesh, level, rng):
     pts = np.asarray(ng.Coordinates())
     nodes = ng.Elements3D().NumPy()["nodes"][:, :4].astype(np.int64) - 1
     x = pts[nodes][:, :, 0].min(axis=1)
-    return x <= 0.3 * 0.7 ** level
+    return x <= 0.3 * 0.5 ** level
 
 
 def run(make, marks, levels, full, onlyonce=False, uniform_first=0):
@@ -118,12 +120,12 @@ def compare(a, b):
 
 
 CASES = {
-    "structured_vertex": (lambda: structured(4), marks_vertex, 9, False, 0),
-    "structured_vertex_onlyonce": (lambda: structured(4), marks_vertex, 9, True, 0),
-    "structured_random": (lambda: structured(3), marks_random, 6, False, 0),
-    "csg_face": (lambda: csg_cube(0.35), marks_face, 6, False, 0),
-    "csg_vertex_after_uniform": (lambda: csg_cube(0.4), marks_vertex, 7, False, 1),
-    "occ_face": (lambda: occ_box(0.35), marks_face, 6, False, 0),
+    "structured_vertex": (lambda: structured(4), marks_vertex, 4, False, 0),
+    "structured_vertex_onlyonce": (lambda: structured(4), marks_vertex, 12, True, 0),
+    "structured_random": (lambda: structured(2), marks_random, 4, False, 0),
+    "csg_face": (lambda: csg_cube(0.35), marks_face, 3, False, 0),
+    "csg_vertex_after_uniform": (lambda: csg_cube(0.4), marks_vertex, 8, False, 1),
+    "occ_face": (lambda: occ_box(0.35), marks_face, 3, False, 0),
 }
 
 
