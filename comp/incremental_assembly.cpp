@@ -109,7 +109,7 @@ namespace ngcomp
 
 
   void BilinearForm :: AssembleIncremental (LocalHeap & lh, optional<FlatArray<int>> changed,
-                                            bool check_coefficients)
+                                            bool check_coefficients, double max_fraction)
   {
     double t0 = WallTime();
     incr_info = IncrementalInfo();
@@ -178,7 +178,8 @@ namespace ngcomp
 
   template <class SCAL>
   void S_BilinearForm<SCAL> ::
-  AssembleIncremental (LocalHeap & clh, optional<FlatArray<int>> changed_in, bool check_coefficients)
+  AssembleIncremental (LocalHeap & clh, optional<FlatArray<int>> changed_in, bool check_coefficients,
+                       double max_fraction)
   {
     static Timer t("BilinearForm::AssembleIncremental"); RegionTimer reg(t);
     static Timer tid("BilinearForm::AssembleIncremental identify");
@@ -321,6 +322,16 @@ namespace ngcomp
     incr_info.ring = ring.Size();
     incr_info.touched_rows = trows.Size();
     tid.Stop();
+    if (ring.Size() > max_fraction * ne)
+      {
+        for (int d : trows) incr_rowmap[d] = -1;
+        size_t nch = incr_info.changed, nring = ring.Size();
+        full ("the elements to recompute (" + ToString(nring) + ") are more than max_fraction = " +
+              ToString(max_fraction) + " of all " + ToString(ne) + " elements: the full assembly is cheaper");
+        incr_info.changed = nch;
+        incr_info.ring = nring;
+        return;
+      }
     incr_info.t_identify = WallTime()-t0;
 
     // ---- element matrices of the ring, stored with their dofs
@@ -476,7 +487,7 @@ namespace ngcomp
     const std::function<void(size_t, FlatArray<DofId>, FlatMatrix<Complex>, LocalHeap&)> &);
   template void S_BilinearForm<float>::CalcElementMatrices (VorB, FlatArray<int>, LocalHeap &,
     const std::function<void(size_t, FlatArray<DofId>, FlatMatrix<float>, LocalHeap&)> &);
-  template void S_BilinearForm<float>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool);
-  template void S_BilinearForm<double>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool);
-  template void S_BilinearForm<Complex>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool);
+  template void S_BilinearForm<float>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool, double);
+  template void S_BilinearForm<double>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool, double);
+  template void S_BilinearForm<Complex>::AssembleIncremental (LocalHeap &, optional<FlatArray<int>>, bool, double);
 }

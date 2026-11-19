@@ -3611,7 +3611,8 @@ integrator : ngsolve.fem.BFI
     .def_property_readonly("loform", [](shared_ptr<BilinearForm> self) 
 			   { return self->GetLowOrderBilinearForm(); })
     
-    .def("AssembleIncremental", [](shared_ptr<BilinearForm> self, py::object changed, bool check_coefficients)
+    .def("AssembleIncremental", [](shared_ptr<BilinearForm> self, py::object changed, bool check_coefficients,
+                                   double max_fraction)
          {
            if (self->NonAssemble())
              throw Exception ("AssembleIncremental: the form is nonassemble");
@@ -3628,12 +3629,13 @@ integrator : ngsolve.fem.BFI
            {
              py::gil_scoped_release release;
              if (have)
-               self->AssembleIncremental (lhp.GetLH(), FlatArray<int>(ch), check_coefficients);
+               self->AssembleIncremental (lhp.GetLH(), FlatArray<int>(ch), check_coefficients, max_fraction);
              else
-               self->AssembleIncremental (lhp.GetLH(), nullopt, check_coefficients);
+               self->AssembleIncremental (lhp.GetLH(), nullopt, check_coefficients, max_fraction);
            }
            return self;
-         }, py::arg("changed")=py::none(), py::arg("check_coefficients")=true, docu_string(R"raw_string(
+         }, py::arg("changed")=py::none(), py::arg("check_coefficients")=true, py::arg("max_fraction")=0.5,
+         docu_string(R"raw_string(
 Bring the matrix up to date after one mesh refinement, at a cost of O(#changed elements) plus one copy of
 the unchanged rows.
 
@@ -3656,6 +3658,10 @@ check_coefficients : bool
   fall back to a full assembly when an integrand holds a GridFunction or a Parameter. Pass False when
   their values on the unchanged elements did not change (e.g. a piecewise constant L2 coefficient
   prolongated by the refinement).
+
+max_fraction : float
+  fall back to a full assembly when the elements to recompute are more than this fraction of all
+  elements (e.g. after a uniform refinement), where the full assembly is cheaper.
 )raw_string"))
 
     .def_property_readonly("incremental_info", [](shared_ptr<BilinearForm> self)

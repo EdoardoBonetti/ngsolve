@@ -98,7 +98,7 @@ def test_graded_3d_equals_full(symmetric_storage, threads):
             T0 = elements(mesh)
             mark_graded(mesh, uniform)
             mesh.Refine()
-            a.AssembleIncremental()
+            a.AssembleIncremental(max_fraction=1.0)          # incremental even where everything changed
             info = a.incremental_info
             assert info["incremental"], info["reason"]
             assert info["changed"] == len(changed_by_compare(T0, elements(mesh)))
@@ -131,7 +131,7 @@ def test_changed_elements_match_compare():
         mark_graded(mesh, uniform)
         mesh.Refine()
         ref = changed_by_compare(T0, elements(mesh))
-        a.AssembleIncremental(changed=ref)     # explicit list
+        a.AssembleIncremental(changed=ref, max_fraction=1.0)     # explicit list
         assert a.incremental_info["incremental"]
         assert a.incremental_info["changed"] == len(ref)
         b = BilinearForm(grad(u) * grad(v) * dx)
@@ -151,7 +151,11 @@ def test_graded_2d_stiffness_mass_x_dependent():
         mark_graded(mesh, uniform)
         mesh.Refine()
         a.AssembleIncremental()
-        assert a.incremental_info["incremental"], a.incremental_info["reason"]
+        info = a.incremental_info
+        if uniform:      # everything changed: the full assembly is cheaper and is done
+            assert not info["incremental"] and "max_fraction" in info["reason"]
+        else:
+            assert info["incremental"], info["reason"]
         b = BilinearForm(form)
         b.Assemble()
         assert_same(a.mat, b.mat)
@@ -163,10 +167,10 @@ def test_full_assemble_after_incremental():
     fes = H1(mesh, order=1)
     u, v = fes.TnT()
     a = BilinearForm(grad(u) * grad(v) * dx)
-    a.AssembleIncremental()
+    a.AssembleIncremental(max_fraction=1.0)
     mark_graded(mesh, False)
     mesh.Refine()
-    a.AssembleIncremental()
+    a.AssembleIncremental(max_fraction=1.0)
     assert a.incremental_info["incremental"]
     A = a.mat
     a.Assemble()
@@ -182,18 +186,18 @@ def test_fallbacks():
     fes = H1(mesh, order=1)
     u, v = fes.TnT()
     a = BilinearForm(grad(u) * grad(v) * dx)
-    a.AssembleIncremental()
-    a.AssembleIncremental()                                  # nothing changed: no-op
+    a.AssembleIncremental(max_fraction=1.0)
+    a.AssembleIncremental(max_fraction=1.0)                                  # nothing changed: no-op
     assert a.incremental_info["incremental"] and a.incremental_info["changed"] == 0
     for _ in range(2):
         mark_graded(mesh, False)
         mesh.Refine()
-    a.AssembleIncremental()
+    a.AssembleIncremental(max_fraction=1.0)
     assert not a.incremental_info["incremental"]
     assert "not exactly one refinement" in a.incremental_info["reason"]
     mark_graded(mesh, False)
     mesh.Refine()
-    a.AssembleIncremental()                                  # back on track after the full assembly
+    a.AssembleIncremental(max_fraction=1.0)                                  # back on track after the full assembly
     assert a.incremental_info["incremental"]
 
     # matrix replaced by a plain Assemble: the next call assembles fully
@@ -202,8 +206,16 @@ def test_fallbacks():
     a.Assemble()
     mark_graded(mesh, False)
     mesh.Refine()
-    a.AssembleIncremental()
+    a.AssembleIncremental(max_fraction=1.0)
     assert "outside AssembleIncremental" in a.incremental_info["reason"]
+
+    mark_graded(mesh, True)                                  # uniform: everything changes
+    mesh.Refine()
+    a.AssembleIncremental()
+    assert not a.incremental_info["incremental"] and "max_fraction" in a.incremental_info["reason"]
+    b = BilinearForm(grad(u) * grad(v) * dx)
+    b.Assemble()
+    assert_same(a.mat, b.mat)
 
     fes2 = H1(mesh, order=2)
     u2, v2 = fes2.TnT()
@@ -217,14 +229,14 @@ def test_fallbacks():
     a3 = BilinearForm(k * grad(u) * grad(v) * dx)
     assert "GridFunction" in a3.IncrementalAssemblyUnsupported()
     assert a3.IncrementalAssemblyUnsupported(check_coefficients=False) == ""
-    a3.AssembleIncremental()
+    a3.AssembleIncremental(max_fraction=1.0)
     mark_graded(mesh, False)
     mesh.Refine()                    # the L2 P0 GridFunction is prolongated: unchanged on unchanged elements
-    a3.AssembleIncremental()
+    a3.AssembleIncremental(max_fraction=1.0)
     assert not a3.incremental_info["incremental"] and "GridFunction" in a3.incremental_info["reason"]
     mark_graded(mesh, False)
     mesh.Refine()
-    a3.AssembleIncremental(check_coefficients=False)
+    a3.AssembleIncremental(check_coefficients=False, max_fraction=1.0)
     assert a3.incremental_info["incremental"]
     b3 = BilinearForm(k * grad(u) * grad(v) * dx)
     b3.Assemble()
