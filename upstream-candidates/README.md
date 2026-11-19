@@ -368,3 +368,21 @@ bugs above (`fix-hcurl-refined-space`, `fix-keep-internal-operators-error`), the
 **Not pushed.** Each MR is pushed and opened only on Edoardo's yes for that MR. Open points: the dual-inverse fix is also
 GitHub PR NGSolve/ngsolve#102 (left untouched); the netgen field-lines MR replaces the loop of Schöberl's 2231ddaf
 (5 days old), worth asking him first.
+
+## ngsjit: classes, parallel loops, integer arrays (2026-11-19; ngsolve-jit branch `jitclass`)
+
+Gap (KG `ngs-jit-parallel-classes`): NGSolve has no Python-level parallel loop, `CompilePythonModule` pastes a
+snippet inside `init()` (no namespace-scope code, so no C++ classes), and pybind11's `py::array_t` default
+(`forcecast`) hands a kernel a converted copy whose writes are lost. A multithreaded, stateful kernel therefore had
+to be hand-written C++. Fixed in the jit submodule (not in NGSolve itself), design in `jit/JITCLASS.md`:
+- `IntArray` / `Int32Array` / `FloatArray`: buffer-protocol views (`FlatArray<T>`), dtype/1-D/contiguous/writable
+  checked once per call, never copied;
+- `for i in prange(n, grain=…)`: `ParallelForRange`, `+=` reductions (one atomic add per task), `atomic_add(a, i, x)`,
+  `a[distinct(i)] += x`; races refused at decoration time;
+- `@ngsjit.jitclass`: fields + compiled methods in one C++ struct, a `module_local` pybind11 class, on-disk cache,
+  `ngsjit.reference(cls)` as the interpreted oracle.
+Tests: `jit/tests/test_ndarray.py`, `test_prange.py`, `test_jitclass.py` (42). A multilevel solver's level sweeps
+rewritten as one jitclass match the hand-written C++ in iterates (2e-14) and speed (one step at 1.02e6 dofs,
+Mac, 8 threads: 16.2 ms jit vs 17.5 ms C++; 1.1e5 dofs: 2.56 vs 2.52 ms; numbers in `jit/JITCLASS.md` §6).
+Upstream candidate (NGSolve, later): a `CompilePythonModule` variant that accepts namespace-scope code, and a
+documented `ParallelFor` usable from compiled snippets.
