@@ -91,6 +91,8 @@ namespace ngla
     MatrixGraph (const MatrixGraph & graph); // , bool stealgraph = false);
     /// move-constuctor
     MatrixGraph (MatrixGraph && graph);
+    /// graph with the given row starts (afirsti.Size() = height+1); the column numbers are not initialized
+    MatrixGraph (Array<size_t> && afirsti, size_t awidth);
     /// 
     MatrixGraph (size_t size, size_t width,
                  FlatTable<int> rowelements, FlatTable<int> colelements, bool symmetric);
@@ -826,6 +828,25 @@ namespace ngla
   };
 
   // specialized in sparsematrix.cpp, declared before anything instantiates them
+  /**
+     Row update of a sparse matrix, for incremental assembly.
+
+     Returns a new matrix of size newheight x newwidth. The rows rows[k] (sorted, unique) hold
+     the entries (cols[k], vals[k]) (columns sorted, unique). Every other row is copied from mat,
+     in contiguous blocks; rows >= mat.Height() that are not listed are empty. The cost is
+     O(newheight) for the row pointers, one memcpy of the copied entries, and O(entries) for
+     the listed rows.
+
+     Requirements: newheight >= mat.Height(), newwidth >= mat.Width() (the copied rows keep
+     their column numbers). A SparseMatrixSymmetric gives a SparseMatrixSymmetric, whose rows
+     hold the lower triangle (columns <= row). The vector scalar, hermitian, SPD and inverse
+     flags are copied.
+  */
+  template <class TM>
+  NGS_DLL_HEADER shared_ptr<SparseMatrix<TM>>
+  ReplaceRows (const SparseMatrix<TM> & mat, size_t newheight, size_t newwidth,
+               FlatArray<int> rows, FlatTable<int> cols, FlatTable<TM> vals);
+
   template <> shared_ptr<BaseSparseMatrix>
   SparseMatrix<double> :: Restrict (const SparseMatrix<double> & prol, shared_ptr<BaseSparseMatrix> cmat) const;
   template <> shared_ptr<BaseSparseMatrix>

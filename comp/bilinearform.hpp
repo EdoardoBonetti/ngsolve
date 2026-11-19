@@ -298,6 +298,41 @@ namespace ngcomp
     /// if reallocate is false, the existing matrix is reused
     void ReAssemble (LocalHeap & lh, bool reallocate = 0);
 
+    /// what the last AssembleIncremental did
+    struct IncrementalInfo
+    {
+      bool incremental = false;   ///< false: a full assembly was done instead
+      string reason;              ///< why the full assembly ("" when incremental)
+      size_t changed = 0;         ///< elements with a new element matrix (bisected slots and appended elements)
+      size_t ring = 0;            ///< elements whose matrix was computed (all elements touching a rebuilt row)
+      size_t touched_rows = 0;    ///< rows rebuilt; the other rows were copied
+      size_t entries = 0;         ///< entries of the rebuilt rows
+      double t_identify = 0, t_elmats = 0, t_rows = 0, t_matrix = 0, t_total = 0;   ///< wall times (s)
+    };
+
+    /**
+       Bring the matrix up to date after one mesh refinement, at a cost of O(#changed elements) plus one
+       copy of the unchanged rows.
+
+       The rows of the dofs of the changed elements are rebuilt from the element matrices of every element
+       touching them; every other row is copied (ReplaceRows). This is exact (the same sums as a full
+       assembly) when the integrands did not change since the last call, and the dofs of unchanged
+       elements keep their numbers (H1 order 1 under netgen's bisection: dof = vertex).
+
+       changed: the elements of the new mesh with a new element matrix. Without it they come from
+       netgen's parent array: every element appended by the refinement, and the slot it was bisected from.
+
+       Falls back to the full assembly (incremental info: incremental = false, with the reason) on the
+       first call, after more than one refinement, for unsupported forms and spaces, with
+       check_coefficients when an integrand holds a GridFunction or a Parameter, and when the elements
+       to recompute are more than max_fraction of all elements (then the full assembly is cheaper).
+    */
+    virtual void AssembleIncremental (LocalHeap & lh, optional<FlatArray<int>> changed = nullopt,
+                                      bool check_coefficients = true, double max_fraction = 0.9);
+    const IncrementalInfo & GetIncrementalInfo () const { return incr_info; }
+    /// why this form and space cannot be assembled incrementally ("" if they can)
+    virtual string IncrementalAssemblyUnsupported (bool check_coefficients) const;
+
     /// assembles matrix at linearization point given by lin
     /// needed for Newton's method
     virtual void AssembleLinearization (const BaseVector & lin,
@@ -516,6 +551,23 @@ namespace ngcomp
     virtual void CleanUpLevel() { ; }
 
   protected:
+    // incremental assembly: the level, sizes and matrix of the last AssembleIncremental, and
+    // scratch markers kept between calls (reset after use, so a call costs O(#changed))
+    IncrementalInfo incr_info;
+    struct IncrementalState
+    {
+      int nlevels = -1;
+      size_t ne = 0, nv = 0, ndof = 0;
+      weak_ptr<BaseMatrix> mat;
+    } incr_state;
+    Array<int> incr_rowmap;      // dof -> rebuilt-row index, -1 elsewhere
+    Array<int> incr_elmark;      // element -> in the ring (int: claimed atomically)
+    Array<int> incr_vmark;       // vertex -> of a changed element
+    Array<Array<int>> incr_colpos;   // per thread: column -> position in the row being merged, -1 elsewhere
+    void RecordIncrementalState ();
+    /// sets the matrix of the finest level (and the matrix the element matrices are added to)
+    virtual void InstallAssembledMatrix (shared_ptr<BaseMatrix> mat);
+
     /// assemble matrix
     virtual void DoAssemble (LocalHeap & lh) = 0;
     void AssembleGF (LocalHeap & lh);
@@ -645,6 +697,18 @@ namespace ngcomp
 
     virtual void ModifyRHS (BaseVector & fd) const override;
 
+  public:
+    typedef SCAL TSCAL_;
+    /**
+       Element matrices of a list of elements (the sum over the integrators of vb, in the element dofs,
+       as AddElementMatrix receives them), threaded over the list only. func(i, dnums, elmat, lh) is
+       called once per listed element elnrs[i] that has an integrator, from several threads.
+    */
+    void CalcElementMatrices (VorB vb, FlatArray<int> elnrs, LocalHeap & lh,
+                              const std::function<void(size_t, FlatArray<DofId>, FlatMatrix<SCAL>, LocalHeap&)> & func);
+    virtual void AssembleIncremental (LocalHeap & lh, optional<FlatArray<int>> changed = nullopt,
+                                      bool check_coefficients = true, double max_fraction = 0.9) override;
+  protected:
     ///
     virtual void DoAssemble (LocalHeap & lh) override;
     virtual void Assemble_facetwise_skeleton_parts_VOL (size_t & gcnt, LocalHeap & lh, const BaseVector * lin = nullptr);
@@ -724,6 +788,13 @@ namespace ngcomp
 
     ///
     virtual void CleanUpLevel() override;
+    virtual void InstallAssembledMatrix (shared_ptr<BaseMatrix> mat) override
+    {
+      auto m = dynamic_pointer_cast<TMATRIX> (mat);
+      if (!m) throw Exception ("InstallAssembledMatrix: the matrix is not a " + string(typeid(TMATRIX).name()));
+      mymatrix = m;
+      BilinearForm::InstallAssembledMatrix (mat);
+    }
 
     ///
     virtual void AddElementMatrix (FlatArray<int> dnums1,
@@ -755,6 +826,13 @@ namespace ngcomp
 			     const Flags & flags);
     virtual ~T_BilinearFormSymmetric () override;
 
+    virtual void InstallAssembledMatrix (shared_ptr<BaseMatrix> mat) override
+    {
+      auto m = dynamic_pointer_cast<TMATRIX> (mat);
+      if (!m) throw Exception ("InstallAssembledMatrix: the matrix is not a " + string(typeid(TMATRIX).name()));
+      mymatrix = m;
+      BilinearForm::InstallAssembledMatrix (mat);
+    }
     virtual void AllocateMatrix () override;
     virtual void CleanUpLevel() override;
     virtual shared_ptr<BilinearForm> GetLowOrderBilinearForm() override;
