@@ -87,6 +87,7 @@ def run(make, marks, levels, full, onlyonce=False, uniform_first=0):
         os.environ["NETGEN_BISECT_FULL"] = "1"
     else:
         os.environ.pop("NETGEN_BISECT_FULL", None)
+        os.environ["NETGEN_BISECT_LOCAL_MAXFRAC"] = "1"    # local on every level, also the near-uniform first ones
     try:
         rng = np.random.default_rng(1)
         mesh = make()
@@ -108,6 +109,7 @@ def run(make, marks, levels, full, onlyonce=False, uniform_first=0):
         return snaps
     finally:
         os.environ.pop("NETGEN_BISECT_FULL", None)
+        os.environ.pop("NETGEN_BISECT_LOCAL_MAXFRAC", None)
 
 
 def compare(a, b):
@@ -138,17 +140,23 @@ def test_local_equals_full(case):
 
 
 def test_local_path_is_used():
-    """the local path really runs (not a silent fallback): its timer counts the calls"""
+    """the local path really runs (not a silent fallback): its timer counts the calls. With the default
+    NETGEN_BISECT_LOCAL_MAXFRAC (10 %), the first, near-uniform levels take the full sweep."""
     os.environ.pop("NETGEN_BISECT_FULL", None)
+    os.environ.pop("NETGEN_BISECT_LOCAL_MAXFRAC", None)
     mesh = structured(4)
     def count():
         return sum(t["counts"] for t in ngsolve.Timers() if t["name"] == "Bisect local")
     before = count()
-    for lev in range(4):
-        mesh.ngmesh.Elements3D().NumPy()["refine"][:] = marks_vertex(mesh, lev, None)
+    nlocal = 0
+    for lev in range(8):
+        m = marks_vertex(mesh, lev, None)
+        mesh.ngmesh.Elements3D().NumPy()["refine"][:] = m
+        # the first Refine sets up the bisection data and takes the full path
+        nlocal += lev > 0 and m.sum() <= 0.1 * mesh.ne
         mesh.Refine()
-    # the first Refine sets up the bisection data and takes the full path
-    assert count() - before == 3
+    assert nlocal >= 3
+    assert count() - before == nlocal
 
 
 if __name__ == "__main__":
