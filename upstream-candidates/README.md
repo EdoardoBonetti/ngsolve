@@ -306,8 +306,9 @@ elements) is not done: the colouring costs 1 s over all 45 levels, about 4 % of 
 surface element back into the mesh, and `MeshTopology::Update` rebuilt the edges, faces and vertex tables from scratch
 (74 % of netgen's part). In an adaptive loop that changes 0.2–3 % of the mesh per level this is most of `Refine`.
 
-Change (netgen 452af26f on fe3ecde8, plus f636f652: the marks scan writes only the flagged tets; NGSolve side: this
-branch only bumps the submodule and adds the test, the benchmark and the results):
+Change (netgen branch `feature-local-bisection`: 452af26f on fe3ecde8, plus f636f652: the marks scan writes only the
+flagged tets; the NGSolve branch of the same name adds only the test, the benchmark and the results, and does not bump
+the submodule: that comes with the netgen merge):
 - `BisectLocal`: the same rounds in the same order as the sweep (ascending element numbers), so the new points, the
   children and their slots are identical, but it visits only the marked tets, the children of the round, and the tets
   at the edges cut since the last check (found by intersecting the two sorted vertex-to-element rows of the up-to-date
