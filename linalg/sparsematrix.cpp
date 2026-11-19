@@ -112,6 +112,19 @@ namespace ngla
     CalcBalancing ();
   }
                                                                                                                                                                                                                   
+  MatrixGraph :: MatrixGraph (Array<size_t> && afirsti, size_t awidth)
+  {
+    if (afirsti.Size() == 0)
+      throw Exception ("MatrixGraph: the row starts need height+1 >= 1 entries");
+    size = afirsti.Size()-1;
+    width = awidth;
+    owner = true;
+    firsti = std::move(afirsti);
+    nze = firsti[size];
+    colnr = NumaDistributedArray<int> (nze);
+    CalcBalancing ();
+  }
+
   MatrixGraph :: MatrixGraph (size_t as, int max_elsperrow) 
   {
     size = as;
@@ -2523,21 +2536,31 @@ shared_ptr<BaseMatrix> CreateSparseMatrixInverse(shared_ptr<const BaseSparseMatr
     FlatVector<TM> oval = mat.GetValues();
 
     talloc.Start();
-    Array<int> cnt(newheight);
+    // row starts: the lengths, then an exclusive prefix sum; the new arrays are written once, by the copy
+    Array<size_t> starts(newheight+1);
     ParallelForRange (newheight, [&] (IntRange r)
       {
         for (auto i : r)
-          cnt[i] = (i < oldh) ? int(ofirst[i+1]-ofirst[i]) : 0;
+          starts[i] = (i < oldh) ? ofirst[i+1]-ofirst[i] : 0;
       });
     for (size_t k = 0; k < nrows; k++)
-      cnt[rows[k]] = cols[k].Size();
+      starts[rows[k]] = cols[k].Size();
+    size_t sum = 0;
+    for (size_t i = 0; i < newheight; i++)
+      {
+        size_t c = starts[i];
+        starts[i] = sum;
+        sum += c;
+      }
+    starts[newheight] = sum;
+    MatrixGraph graph(std::move(starts), newwidth);
 
     shared_ptr<SparseMatrix<TM>> res;
     if constexpr (ngbla::Height<TM>() == ngbla::Width<TM>())
       if (symmetric)
-        res = make_shared<SparseMatrixSymmetric<TM>> (cnt);
+        res = make_shared<SparseMatrixSymmetric<TM>> (std::move(graph));
     if (!res)
-      res = make_shared<SparseMatrix<TM>> (cnt, newwidth);
+      res = make_shared<SparseMatrix<TM>> (std::move(graph));
     talloc.Stop();
 
     res->CopyVectorScalar (mat);

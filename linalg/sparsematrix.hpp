@@ -91,6 +91,8 @@ namespace ngla
     MatrixGraph (const MatrixGraph & graph); // , bool stealgraph = false);
     /// move-constuctor
     MatrixGraph (MatrixGraph && graph);
+    /// graph with the given row starts (afirsti.Size() = height+1); the column numbers are not initialized
+    MatrixGraph (Array<size_t> && afirsti, size_t awidth);
     /// 
     MatrixGraph (size_t size, size_t width,
                  FlatTable<int> rowelements, FlatTable<int> colelements, bool symmetric);
