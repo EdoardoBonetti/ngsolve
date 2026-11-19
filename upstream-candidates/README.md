@@ -298,6 +298,67 @@ changes netgen's bisection and topology rebuild (≈ 25 s) are 88 % of `Refine`;
 (dof tables, free dofs, GridFunction updates, ...) are not split further. Incremental block colouring (only the blocks of new
 elements) is not done: the colouring costs 1 s over all 45 levels, about 4 % of what netgen takes on the same levels.
 
+## Incremental assembly after mesh refinement (2026-11-19; branch `feature-incremental-assembly`)
+After a local `mesh.Refine()` a few per cent of the elements change, but `Assemble()` rebuilds the matrix graph,
+colours the space and recomputes every element matrix: O(N) per level. `dx(definedonelements=...)` does not help (its
+element loop still visits every element, and the graph is rebuilt).
+Change (three pieces, `linalg/sparsematrix.cpp`, `comp/incremental_assembly.cpp`, bindings):
+- `ReplaceRows(mat, height, width, rows, cols, vals)`: a new sparse matrix whose listed rows are replaced and whose
+  other rows are copied in contiguous blocks (one memcpy per block); rows may only be appended; symmetric storage and
+  the matrix flags are kept. Python `SparseMatrix.ReplaceRows(height, width, rows, rowptr, cols, vals)`. With it,
+  `MatrixGraph(Array<size_t>&& firsti, width)`, a graph whose column numbers the caller writes once.
+- `S_BilinearForm::CalcElementMatrices(vb, elements, lh, func)`: the element matrices of a list of elements (all
+  integrators, in element dofs as `AddElementMatrix` gets them), threaded over the list only. Python
+  `BilinearForm.ElementMatricesCOO(elements, vb=VOL)`.
+- `BilinearForm::AssembleIncremental(lh, changed, check_coefficients, max_fraction)`, Python
+  `a.AssembleIncremental(changed=None, check_coefficients=True, max_fraction=0.5)` and `a.incremental_info`: after one
+  refinement, the rows of the dofs of the changed elements are rebuilt from the element matrices of every element
+  touching them (the "ring": the vertex patches of the changed elements), and every other row is copied. Exact: it
+  forms the same sums as the full assembly, in a fixed (element-number) order. The changed elements come from netgen's
+  multilevel parent array in O(#new): the elements appended by the refinement and the slots they were bisected from
+  (bisection keeps unchanged elements in their slots and the first child in the parent's slot). Rows of untouched
+  dofs cannot change, since every element touching them is unchanged. Falls back to `ReAssemble` (reason in
+  `incremental_info`) on the first call, after more than one refinement, when the matrix was replaced outside, when
+  the ring exceeds `max_fraction` of the elements (uniform refinement: the full assembly is cheaper), for forms with
+  condensation, boundary/skeleton/special elements, registered preconditioners, a low-order form, nonassemble/
+  matrix-free, deformations, and when an integrand holds a GridFunction or Parameter (unless
+  `check_coefficients=False`). Spaces: scalar H1 of order 1 only (dof = vertex, old vertices keep their numbers);
+  order p needs a dof map old → new for the edge/face dofs, which netgen renumbers.
+  `T_BilinearForm(Symmetric)::InstallAssembledMatrix` keeps the matrix the form adds into in sync, so a later
+  `Assemble()` at the same level is correct. The incremental path never builds the block or element colouring.
+Header change (`BilinearForm` members), so add-ons must be rebuilt.
+Test: `tests/pytest/test_incremental_assembly.py` (10 cases, 15 s on the Mac): 3D graded bisection hierarchy (two
+cubes at a vertex, K = 1e6, 1 uniform + 6 graded levels), non-symmetric and symmetric storage, serial and with the
+TaskManager: equal to a fresh full assembly to ≤ 1e-12 relative with identical CSR arrays on every level, and the
+changed set from the parent array equals a comparison of the element arrays; 2D with an x-dependent stiffness + mass
+form; `Assemble()` after `AssembleIncremental()`; the fallbacks; `ReplaceRows` against a dense reference and its
+checks; `ElementMatricesCOO` summed equals the matrix. Full suite on the Mac (first commit): 2360 passed, 58 skipped,
+0 failed (10 min).
+
+Measured on tensor, 8 threads (machine load 46–95 during the runs), the 3D graded hierarchy of the lazy-colouring
+entry (per level: `AssembleIncremental()`, then `a.Assemble()` of a second persistent form, both `nonmultilevel`;
+the full assembly pays the block colouring, the incremental one never does):
+
+| | levels | Σ full `Assemble()` | Σ incremental | gain | ideal (Σ full · changed/N) |
+|---|---|---|---|---|---|
+| middle: 164 481 dofs at the end, 947 364 tets, 25 296 changed per level | 43 graded | 11.90 s | 0.59 s | 20× | 0.60 s |
+| big: 2.2 M dofs, 12.9 M tets, 32.6 M nonzeros, 25 296 changed per level (0.2 %) | 15 graded (after 4 uniform) | 109.4 s | 1.86 s | 59× | 0.22 s |
+
+Middle size, summed: full = graph 2.21 + colouring 1.24 + element work 6.51 s (+ rest); incremental = identify 0.13 +
+element matrices 0.25 + rows 0.15 + new matrix 0.07 s. Per level ≈ 14 ms, flat in N (the full assembly grows from
+0.05 to 0.56 s). The first two graded levels change more than half of the mesh and fall back (max_fraction). Max.
+rel. difference 1.6e-16, identical pattern on every level.
+Big size, summed over the 15 graded levels: full = graph 29.6 + colouring 19.9 + element work 62.9 s; incremental =
+identify 0.10 + element matrices 0.08 + rows 0.05 + new matrix 1.62 s. The local work is ≈ 15 ms per level; the rest
+is the O(nnz) floor of a copying update: the new matrix is written into fresh memory (profile: `ReplaceRows` 94 ms
+per level, of which the copy 82 ms and the allocation 12 ms) and the old 400 MB matrix is freed (≈ 60 ms). Next step:
+update in place (rows with slack, or reuse the buffers of the previous matrix when nothing else holds it), or
+transparent huge pages for the matrix arrays (tensor runs THP in `madvise` mode). The four uniform levels fall back
+to the full assembly (max_fraction). Max. rel. difference 1.8e-17 on the checked levels (every 5th and the last),
+identical pattern. First commit only (v1, load 95–100): middle 1.18 s against 18.1 s, big 2.95 s against 177 s.
+Results: `results/incremental_assembly_tensor.json` (per level and summed; `v1` = the first commit, before the
+row-merge and copy optimisations).
+
 ## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
 
 `PointBetween` re-evaluated every bisection midpoint on the OCC curve (`newp = GetPoint(t)`), whose evaluation carries
