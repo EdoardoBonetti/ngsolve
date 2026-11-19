@@ -24,6 +24,65 @@
 
 namespace ngcomp
 {
+  // func(i, out) for i < n, in parallel; out is a task-local array, the results are concatenated
+  // (their order may change from run to run)
+  template <typename F>
+  static Array<int> ParallelCollect (size_t n, F func)
+  {
+    int ntasks = (n < 2048) ? 1 : 4*TaskManager::GetNumThreads();
+    Array<Array<int>> parts(ntasks);
+    ParallelJob ([&] (const TaskInfo & ti)
+      {
+        auto r = Range(n).Split (ti.task_nr, ti.ntasks);
+        for (auto i : r)
+          func (i, parts[ti.task_nr]);
+      }, ntasks);
+    size_t tot = 0;
+    for (auto & p : parts) tot += p.Size();
+    Array<int> res(tot);
+    size_t pos = 0;
+    for (auto & p : parts)
+      {
+        res.Range(pos, pos+p.Size()) = p;
+        pos += p.Size();
+      }
+    return res;
+  }
+
+  // as ParallelCollect, with two outputs
+  template <typename F>
+  static tuple<Array<int>,Array<int>> ParallelCollect2 (size_t n, F func)
+  {
+    int ntasks = (n < 2048) ? 1 : 4*TaskManager::GetNumThreads();
+    Array<Array<int>> parts1(ntasks), parts2(ntasks);
+    ParallelJob ([&] (const TaskInfo & ti)
+      {
+        auto r = Range(n).Split (ti.task_nr, ti.ntasks);
+        for (auto i : r)
+          func (i, parts1[ti.task_nr], parts2[ti.task_nr]);
+      }, ntasks);
+    auto concat = [] (Array<Array<int>> & parts)
+    {
+      size_t tot = 0;
+      for (auto & p : parts) tot += p.Size();
+      Array<int> res(tot);
+      size_t pos = 0;
+      for (auto & p : parts)
+        {
+          res.Range(pos, pos+p.Size()) = p;
+          pos += p.Size();
+        }
+      return res;
+    };
+    return { concat(parts1), concat(parts2) };
+  }
+
+  // claim a marker: true for the one caller that changes it from 'from' to 'to'
+  inline bool Claim (int & mark, int from, int to)
+  {
+    return AsAtomic(mark).compare_exchange_strong (from, to);
+  }
+
 
   void BilinearForm :: RecordIncrementalState ()
   {
@@ -186,6 +245,12 @@ namespace ngcomp
     static Timer tel("BilinearForm::AssembleIncremental elmats");
     static Timer trowstimer("BilinearForm::AssembleIncremental rows");
     static Timer tmat("BilinearForm::AssembleIncremental matrix");
+    static Timer tid_children("BilinearForm::AssembleIncremental identify children");
+    static Timer tid_rows("BilinearForm::AssembleIncremental identify rows+vertices");
+    static Timer tid_ring("BilinearForm::AssembleIncremental identify ring");
+    static Timer trows_table("BilinearForm::AssembleIncremental rows table");
+    static Timer trows_merge("BilinearForm::AssembleIncremental rows merge");
+    static Timer trows_copy("BilinearForm::AssembleIncremental rows copy");
 
     double t0 = WallTime();
     incr_info = IncrementalInfo();
@@ -256,6 +321,7 @@ namespace ngcomp
         incr_rowmap.Range(old, ndof) = -1;
       }
 
+    tid_children.Start();
     Array<int> children;
     if (changed_in)
       {
@@ -279,6 +345,7 @@ namespace ngcomp
             if (p < 0 || size_t(p) >= i)
               {
                 tid.Stop();
+                tid_children.Stop();
                 return full ("netgen's parent array does not describe this refinement (element " + ToString(i) +
                              " has parent " + ToString(p) + ")");
               }
@@ -288,37 +355,47 @@ namespace ngcomp
         for (int e : children) incr_elmark[e] = 0;
       }
     incr_info.changed = children.Size();      // order: as found (deterministic), no sort needed
+    tid_children.Stop();
+    tid_rows.Start();
 
-    // rebuilt rows: the dofs of the changed elements
-    Array<int> trows;
-    Array<int> tverts;
-    {
-      Array<DofId> dnums;
-      for (int e : children)
-        {
-          ElementId ei(VOL, e);
-          fespace->GetDofNrs (ei, dnums);
-          for (auto d : dnums)
-            if (IsRegularDof(d) && incr_rowmap[d] == -1)
-              {
-                incr_rowmap[d] = -2;
-                trows.Append (d);
-              }
-          for (auto v : ma->GetElement(ei).Vertices())
-            if (!incr_vmark[v]) { incr_vmark[v] = 1; tverts.Append(v); }
-        }
-    }
+    // rebuilt rows: the dofs of the changed elements; and their vertices (parallel, atomic claims)
+    auto [trows, tverts] = ParallelCollect2 (children.Size(), [&] (size_t j, Array<int> & outd, Array<int> & outv)
+      {
+        ElementId ei(VOL, children[j]);
+        ArrayMem<DofId,64> dnums;
+        fespace->GetDofNrs (ei, dnums);
+        for (auto d : dnums)
+          if (IsRegularDof(d) && Claim (incr_rowmap[d], -1, -2))
+            outd.Append (d);
+        for (auto v : ma->GetElement(ei).Vertices())
+          if (Claim (incr_vmark[v], 0, 1))
+            outv.Append (v);
+      });
     QuickSort (trows);
-    for (size_t k = 0; k < trows.Size(); k++)
-      incr_rowmap[trows[k]] = k;
-    for (int v : tverts) incr_vmark[v] = 0;
+    ParallelForRange (trows.Size(), [&] (IntRange r)
+      {
+        for (auto k : r) incr_rowmap[trows[k]] = k;
+      });
+    ParallelForRange (tverts.Size(), [&] (IntRange r)
+      {
+        for (auto k : r) incr_vmark[tverts[k]] = 0;
+      });
 
-    // ring: every element with a vertex of a changed element (contains every element with a rebuilt dof)
-    Array<int> ring;
-    for (int v : tverts)
-      for (int e : ma->GetVertexElements (v, VOL))
-        if (!incr_elmark[e]) { incr_elmark[e] = 1; ring.Append(e); }
-    for (int e : ring) incr_elmark[e] = 0;    // ring order: as found (deterministic), no sort needed
+    tid_rows.Stop();
+    tid_ring.Start();
+    // ring: every element with a vertex of a changed element (contains every element with a rebuilt dof);
+    // its order does not matter, the row sums are ordered by element number
+    Array<int> ring = ParallelCollect (tverts.Size(), [&] (size_t j, Array<int> & out)
+      {
+        for (int e : ma->GetVertexElements (tverts[j], VOL))
+          if (Claim (incr_elmark[e], 0, 1))
+            out.Append (e);
+      });
+    ParallelForRange (ring.Size(), [&] (IntRange r)
+      {
+        for (auto k : r) incr_elmark[ring[k]] = 0;
+      });
+    tid_ring.Stop();
     incr_info.ring = ring.Size();
     incr_info.touched_rows = trows.Size();
     tid.Stop();
@@ -376,6 +453,7 @@ namespace ngcomp
     double t2 = WallTime();
     RegionTimer rrows(trowstimer);
     size_t nrows = trows.Size();
+    trows_table.Start();
     constexpr int SHIFT = 16;      // code = ring index << SHIFT | local row
     TableCreator<size_t> creator(nrows);
     for ( ; !creator.Done(); creator++)
@@ -407,17 +485,38 @@ namespace ngcomp
     Array<int> rawcols(rawoff[nrows]);
     Array<SCAL> rawvals(rawoff[nrows]);
     Array<int> rowcnt(nrows);
+    trows_table.Stop();
+    trows_merge.Start();
 
+    // per row: the sources in element-number order (fixes the summation order), the columns gathered with a
+    // per-thread position map (persistent, reset after each row), then the few unique columns sorted
+    {
+      int nthreads = TaskManager::GetMaxThreads();
+      if (incr_colpos.Size() < size_t(nthreads))
+        incr_colpos.SetSize (nthreads);
+    }
     ParallelForRange (nrows, [&] (IntRange r)
       {
-        // (column, ring index) is unique per row: sorting by it fixes the summation order (deterministic)
-        struct Entry { int col; int src; SCAL val; };
-        Array<Entry> ents;
+        auto & pos = incr_colpos[TaskManager::GetThreadId()];
+        if (pos.Size() < ndof)
+          {
+            size_t old = pos.Size();
+            pos.SetSize (ndof);
+            pos.Range(old, ndof) = -1;
+          }
         for (auto k : r)
           {
             int row = trows[k];
-            ents.SetSize0();
-            for (size_t code : rowsources[k])
+            FlatArray<size_t> src = rowsources[k];
+            QuickSort (src, [&] (size_t x, size_t y)
+              {
+                int ex = ring[x >> SHIFT], ey = ring[y >> SHIFT];
+                return ex < ey || (ex == ey && x < y);
+              });
+            int * cols = &rawcols[rawoff[k]];
+            SCAL * vals = &rawvals[rawoff[k]];
+            int cnt = 0;
+            for (size_t code : src)
               {
                 size_t i = code >> SHIFT;
                 int a = code & ((size_t(1) << SHIFT) - 1);
@@ -428,29 +527,40 @@ namespace ngcomp
                     DofId c = dofs[b];
                     if (!IsRegularDof(c)) continue;
                     if (symmetric_storage && c > row) continue;
-                    ents.Append (Entry{ int(c), int(i), mrow[b] });
+                    int & p = pos[c];
+                    if (p < 0)
+                      {
+                        p = cnt;
+                        cols[cnt] = c;
+                        vals[cnt] = mrow[b];
+                        cnt++;
+                      }
+                    else
+                      vals[p] += mrow[b];
                   }
               }
-            QuickSort (ents, [] (const Entry & x, const Entry & y)
+            for (int j = 0; j < cnt; j++)
+              pos[cols[j]] = -1;
+            for (int j = 1; j < cnt; j++)       // insertion sort of the unique columns (a few dozen)
               {
-                return x.col < y.col || (x.col == y.col && x.src < y.src);
-              });
-            size_t out = rawoff[k], cnt = 0;
-            for (auto & e : ents)
-              {
-                if (cnt > 0 && rawcols[out+cnt-1] == e.col)
-                  rawvals[out+cnt-1] += e.val;
-                else
+                int c = cols[j];
+                SCAL v = vals[j];
+                int l = j-1;
+                while (l >= 0 && cols[l] > c)
                   {
-                    rawcols[out+cnt] = e.col;
-                    rawvals[out+cnt] = e.val;
-                    cnt++;
+                    cols[l+1] = cols[l];
+                    vals[l+1] = vals[l];
+                    l--;
                   }
+                cols[l+1] = c;
+                vals[l+1] = v;
               }
             rowcnt[k] = cnt;
           }
       }, TasksPerThread(4));
 
+    trows_merge.Stop();
+    trows_copy.Start();
     Table<int> newcols(rowcnt);
     Table<SCAL> newvals(rowcnt);
     ParallelForRange (nrows, [&] (IntRange r)
@@ -462,6 +572,7 @@ namespace ngcomp
           }
       });
     for (int d : trows) incr_rowmap[d] = -1;
+    trows_copy.Stop();
     incr_info.entries = newcols.AsArray().Size();
     incr_info.t_rows = WallTime()-t2;
 

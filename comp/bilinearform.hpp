@@ -561,8 +561,9 @@ namespace ngcomp
       weak_ptr<BaseMatrix> mat;
     } incr_state;
     Array<int> incr_rowmap;      // dof -> rebuilt-row index, -1 elsewhere
-    Array<char> incr_elmark;     // element -> in the ring
-    Array<char> incr_vmark;      // vertex -> of a changed element
+    Array<int> incr_elmark;      // element -> in the ring (int: claimed atomically)
+    Array<int> incr_vmark;       // vertex -> of a changed element
+    Array<Array<int>> incr_colpos;   // per thread: column -> position in the row being merged, -1 elsewhere
     void RecordIncrementalState ();
     /// sets the matrix of the finest level (and the matrix the element matrices are added to)
     virtual void InstallAssembledMatrix (shared_ptr<BaseMatrix> mat);
