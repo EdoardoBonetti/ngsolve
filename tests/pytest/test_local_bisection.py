@@ -146,7 +146,7 @@ def test_local_path_is_used():
     os.environ.pop("NETGEN_BISECT_LOCAL_MAXFRAC", None)
     mesh = structured(4)
     def count():
-        return sum(t["counts"] for t in ngsolve.Timers() if t["name"] == "Bisect local")
+        return sum(t["counts"] for t in ngsolve.Timers() if t["name"] == "Bisect local: rounds")
     before = count()
     nlocal = 0
     for lev in range(8):
