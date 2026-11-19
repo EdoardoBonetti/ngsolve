@@ -451,6 +451,19 @@ lot of new non-zero entries in the matrix!\n" << endl;
   }
 
   
+  /// the last block coloring of the volume elements, with the vertices of the elements it was built for
+  struct FESpace::BlockBuildState
+  {
+    size_t ne = 0;              // number of volume elements at the last build
+    int stride = 0;             // vertices stored per element (padded with -1)
+    Array<int> verts;           // ne*stride vertex numbers, -1 padded
+    Array<int8_t> definedon;    // the space was defined on the element
+    Table<int> blocks, coloring;
+    bool have_prev = false;     // blocks/coloring hold the tables of the last build
+    bool incremental = false;   // the last build was incremental
+    size_t moved = 0;           // elements put into new blocks by the last incremental build
+  };
+
   FESpace :: ~FESpace ()
   {
     this->GetMeshAccess()->updateSignal.Remove(this);
@@ -745,6 +758,204 @@ lot of new non-zero entries in the matrix!\n" << endl;
   }
 
 
+  // the vertices of all volume elements, for the next incremental update
+  static void SaveBlockVertices (const FESpace & fes, const MeshAccess & ma, FESpace::BlockBuildState & st)
+  {
+    size_t ne = ma.GetNE(VOL);
+    int stride = 0;
+    for (size_t nr = 0; nr < ne; nr++)
+      stride = max(stride, int(ma.GetElVertices(ElementId(VOL, nr)).Size()));
+    st.ne = ne;
+    st.stride = stride;
+    st.verts.SetSize(ne*stride);
+    st.definedon.SetSize(ne);
+    ParallelForRange (ne, [&] (IntRange r)
+      {
+        for (size_t nr : r)
+          {
+            ElementId ei(VOL, nr);
+            auto v = ma.GetElVertices(ei);
+            for (int i = 0; i < stride; i++)
+              st.verts[nr*stride+i] = i < v.Size() ? int(v[i]) : -1;
+            st.definedon[nr] = fes.DefinedOn(ei);
+          }
+      });
+  }
+
+  /*
+    Incremental block coloring after a bisection refinement (netgen keeps unchanged volume elements in
+    their slots, puts one child of a bisected element into its slot and appends the other children, and
+    keeps the old vertex numbers). Needs fes.BlockConflictsByVertices().
+    - changed slots (other vertices) and appended elements leave their old blocks; the old blocks keep their
+      colors: removing elements does not create conflicts, and unchanged elements conflict as before;
+    - the moved elements form new blocks (sorted by smallest vertex), colored greedily against the colors of
+      all blocks with an element at one of their vertices: conflicts imply a common vertex.
+    Returns false (and changes nothing) if a full build is better or the assumptions do not hold.
+  */
+  static bool IncrementalBlockColoring (const FESpace & fes, const MeshAccess & ma, FESpace::BlockBuildState & st,
+                                        Table<int> & blocks, Table<int> & coloring)
+  {
+    static Timer t("FESpace - block coloring, incremental"); RegionTimer reg(t);
+    static Timer tcmp("FESpace - block coloring, incremental compare");
+    static Timer tnew("FESpace - block coloring, incremental new blocks");
+    static Timer tcol("FESpace - block coloring, incremental greedy");
+    static Timer tsave("FESpace - block coloring, incremental save");
+    size_t ne = ma.GetNE(VOL), ne_old = st.ne;
+    int stride = st.stride;
+    if (!st.have_prev || ne < ne_old || st.blocks.Size() == 0) return false;
+
+    // 0: unchanged, 1: into a new block, 2: changed and no longer in the space
+    tcmp.Start();
+    Array<int8_t> moved(ne);
+    atomic<bool> too_many_vertices(false);
+    ParallelForRange (ne, [&] (IntRange r)
+      {
+        for (size_t nr : r)
+          {
+            ElementId ei(VOL, nr);
+            bool def = fes.DefinedOn(ei);
+            auto v = ma.GetElVertices(ei);
+            if (v.Size() > size_t(stride)) too_many_vertices = true;
+            if (nr >= ne_old) { moved[nr] = def ? 1 : 0; continue; }
+            bool same = (def == bool(st.definedon[nr])) && v.Size() <= size_t(stride);
+            for (int i = 0; same && i < stride; i++)
+              same = st.verts[nr*stride+i] == (i < v.Size() ? int(v[i]) : -1);
+            moved[nr] = same ? 0 : (def ? 1 : 2);
+          }
+      });
+    tcmp.Stop();
+    if (too_many_vertices) return false;
+
+    Array<int> mv;
+    for (size_t nr = 0; nr < ne; nr++)
+      if (moved[nr] == 1) mv.Append(nr);
+
+    // kept part of the old blocks
+    size_t nb_old = st.blocks.Size();
+    Array<int> keep(nb_old);
+    ParallelFor (nb_old, [&] (size_t b)
+      {
+        int cnt = 0;
+        for (int el : st.blocks[b]) if (moved[el] == 0) cnt++;
+        keep[b] = cnt;
+      });
+    size_t nkept = 0, nkb = 0;
+    for (int k : keep) { nkept += k; if (k) nkb++; }
+    size_t nels = nkept + mv.Size();
+    if (mv.Size() > 0.3 * nels) return false;      // a full build gives better blocks
+
+    size_t B = clamp<size_t> (nels / (64*max(1, TaskManager::GetMaxThreads())), 16, 256);
+    size_t nbnew = (mv.Size()+B-1) / B;
+    size_t nbfresh = (nels+B-1) / B;
+    if (nkb + nbnew > 2*nbfresh + 16) return false;  // too fragmented: rebuild
+
+    tnew.Start();
+    // moved elements sorted by smallest vertex
+    Array<int> key(mv.Size()), index(mv.Size());
+    ParallelFor (mv.Size(), [&] (size_t i)
+      {
+        int minv = numeric_limits<int>::max();
+        for (auto v : ma.GetElVertices(ElementId(VOL, mv[i]))) minv = min(minv, int(v));
+        key[i] = minv;
+        index[i] = i;
+      });
+    QuickSortI (key, index);
+
+    Array<int> bcol_old(nb_old);
+    for (size_t c = 0; c < st.coloring.Size(); c++)
+      for (int b : st.coloring[c]) bcol_old[b] = c;
+
+    size_t nb = nkb + nbnew;
+    Array<int> bsize(nb), bcol(nb), oldnr(nkb);
+    size_t bi = 0;
+    for (size_t b = 0; b < nb_old; b++)
+      if (keep[b]) { bsize[bi] = keep[b]; bcol[bi] = bcol_old[b]; oldnr[bi] = b; bi++; }
+    for (size_t b = 0; b < nbnew; b++)
+      {
+        bsize[nkb+b] = min(B, mv.Size()-b*B);
+        bcol[nkb+b] = -1;
+      }
+    Table<int> newblocks(bsize);
+    ParallelFor (nkb, [&] (size_t b)
+      {
+        int j = 0;
+        for (int el : st.blocks[oldnr[b]])
+          if (moved[el] == 0) newblocks[b][j++] = el;
+      });
+    for (size_t i = 0; i < mv.Size(); i++)
+      newblocks[nkb + i/B][i%B] = mv[index[i]];
+
+    Array<int> el2block(ne);
+    el2block = -1;
+    ParallelFor (nb, [&] (size_t b)
+      {
+        for (int el : newblocks[b]) el2block[el] = b;
+      });
+    tnew.Stop();
+
+    // greedy coloring of the new blocks against the blocks at their vertices
+    tcol.Start();
+    int maxcolor = -1;
+    for (int c : bcol) maxcolor = max(maxcolor, c);
+    Array<int> mark(maxcolor+2+64);
+    mark = -1;
+    for (size_t b = nkb; b < nb; b++)
+      {
+        for (int el : newblocks[b])
+          for (auto v : ma.GetElVertices(ElementId(VOL, el)))
+            for (auto el2 : ma.GetVertexElements(v))
+              {
+                int b2 = el2block[el2];
+                if (b2 >= 0 && size_t(b2) != b && bcol[b2] >= 0)
+                  mark[bcol[b2]] = b;
+              }
+        int c = 0;
+        while (c < mark.Size() && mark[c] == int(b)) c++;
+        if (c+1 >= mark.Size())
+          {
+            size_t old = mark.Size();
+            mark.SetSize(2*old);
+            for (size_t i = old; i < mark.Size(); i++) mark[i] = -1;
+          }
+        bcol[b] = c;
+        maxcolor = max(maxcolor, c);
+      }
+
+    Array<int> cntcol(maxcolor+1);
+    cntcol = 0;
+    for (int c : bcol) cntcol[c]++;
+    Table<int> newcoloring(cntcol);
+    cntcol = 0;
+    for (size_t b = 0; b < nb; b++)
+      newcoloring[bcol[b]][cntcol[bcol[b]]++] = b;
+    tcol.Stop();
+
+    // vertices of the changed and appended slots for the next update
+    tsave.Start();
+    st.verts.SetSize(ne*stride);
+    st.definedon.SetSize(ne);   // Array::SetSize keeps the old entries
+    ParallelForRange (ne, [&] (IntRange r)
+      {
+        for (size_t nr : r)
+          if (nr >= ne_old || moved[nr] != 0)
+            {
+              ElementId ei(VOL, nr);
+              auto v = ma.GetElVertices(ei);
+              for (int i = 0; i < stride; i++)
+                st.verts[nr*stride+i] = i < v.Size() ? int(v[i]) : -1;
+              st.definedon[nr] = fes.DefinedOn(ei);
+            }
+      });
+    st.ne = ne;
+    st.moved = mv.Size();
+    tsave.Stop();
+
+    blocks = std::move(newblocks);
+    coloring = std::move(newcoloring);
+    return true;
+  }
+
+
   void FESpace :: BuildElementBlocks (VorB vb) const
   {
     if (block_state[vb].load(std::memory_order_acquire) != BLOCKS_PENDING) return;
@@ -752,7 +963,21 @@ lot of new non-zero entries in the matrix!\n" << endl;
     if (block_state[vb].load(std::memory_order_relaxed) != BLOCKS_PENDING) return;
     // the blocks are built from the current mesh and the dof tables of the last Update
     CheckUpToDate();
-    BuildBlockColoring (*this, *ma, vb, element_blocks[vb], block_coloring[vb]);
+    bool incremental = vb == VOL && BlockConflictsByVertices() && ma->GetNPeriodicIdentifications() == 0;
+    if (incremental && !block_build_state)
+      block_build_state = make_unique<BlockBuildState>();
+    if (incremental && IncrementalBlockColoring (*this, *ma, *block_build_state, element_blocks[vb], block_coloring[vb]))
+      block_build_state->incremental = true;
+    else
+      {
+        BuildBlockColoring (*this, *ma, vb, element_blocks[vb], block_coloring[vb]);
+        if (incremental)
+          {
+            SaveBlockVertices (*this, *ma, *block_build_state);
+            block_build_state->incremental = false;
+            block_build_state->moved = 0;
+          }
+      }
     block_state[vb].store(BLOCKS_BUILT, std::memory_order_release);
   }
 
@@ -781,6 +1006,74 @@ lot of new non-zero entries in the matrix!\n" << endl;
         block_coloring[vb] = Table<int>();
         block_state[vb] = BLOCKS_NONE;
       }
+    block_build_state.reset();
+  }
+
+  void FESpace :: InvalidateElementBlocks ()
+  {
+    lock_guard<mutex> guard(block_mutex);
+    // keep the last built volume blocks for an incremental update (an update without a build in between keeps
+    // the older ones, which still match the vertices saved with them)
+    if (block_build_state && block_state[VOL] == BLOCKS_BUILT)
+      {
+        block_build_state->blocks = std::move(element_blocks[VOL]);
+        block_build_state->coloring = std::move(block_coloring[VOL]);
+        block_build_state->have_prev = true;
+      }
+    for (auto vb : { VOL, BND, BBND, BBBND })
+      {
+        element_blocks[vb] = Table<int>();
+        block_coloring[vb] = Table<int>();
+        block_state[vb] = BLOCKS_NONE;
+      }
+    block_state[VOL] = BLOCKS_PENDING;
+  }
+
+  bool FESpace :: CheckBlockColoring (VorB vb) const
+  {
+    const Table<int> & blocks = ElementBlocks(vb);
+    const Table<int> & coloring = BlockColoring(vb);
+    if (blocks.Size() == 0) return true;
+    size_t ne = ma->GetNE(vb);
+    Array<int> count(ne);
+    count = 0;
+    for (auto b : blocks)
+      for (int el : b)
+        {
+          if (el < 0 || size_t(el) >= ne) return false;
+          count[el]++;
+        }
+    for (size_t nr = 0; nr < ne; nr++)
+      if (count[nr] != (DefinedOn(ElementId(vb, nr)) ? 1 : 0)) return false;
+    Array<int> bcount(blocks.Size());
+    bcount = 0;
+    for (auto col : coloring)
+      for (int b : col) bcount[b]++;
+    for (int c : bcount) if (c != 1) return false;
+    Array<int> owner_col(GetNDof()), owner_block(GetNDof());
+    owner_col = -1;
+    Array<DofId> dofs;
+    for (size_t c = 0; c < coloring.Size(); c++)
+      for (int b : coloring[c])
+        for (int el : blocks[b])
+          {
+            GetDofNrs (ElementId(vb, el), dofs);
+            for (auto d : dofs)
+              if (IsRegularDof(d) && !IsAtomicDof(d))
+                {
+                  if (owner_col[d] == int(c) && owner_block[d] != b) return false;
+                  owner_col[d] = c;
+                  owner_block[d] = b;
+                }
+          }
+    return true;
+  }
+
+  std::tuple<bool,size_t> FESpace :: LastBlockBuild () const
+  {
+    if (low_order_space) return low_order_space->LastBlockBuild();
+    if (!block_build_state) return { false, 0 };
+    return { block_build_state->incremental, block_build_state->moved };
   }
 
 
@@ -948,8 +1241,7 @@ lot of new non-zero entries in the matrix!\n" << endl;
         }
     }
     // element blocks of the volume elements: built on first use (ElementBlocks / BlockColoring)
-    ClearElementBlocks();
-    block_state[VOL] = BLOCKS_PENDING;
+    InvalidateElementBlocks();
     // invalidate facet_coloring
     facet_coloring = Table<int>();
        
@@ -1884,33 +2176,34 @@ lot of new non-zero entries in the matrix!\n" << endl;
     if (!all_elements && dofcheck_meshstamp[vb] == stamp && dofcheck_ndof[vb] == GetNDof()) return;
     if (!NeedsDofTransformation() && int(vb) <= ma->GetDimension() && ma->GetNE(vb))
       {
+        static Timer t("FESpace::CheckDofConsistency"); RegionTimer reg(t);
         LocalHeap lh(1000*1000, "CheckDofConsistency");
         Array<DofId> dnums;
-        auto & classes = ma->GetElementsOfClass(vb);
-        // one element per element class and region
-        Array<int> seen;
-        for (size_t i = 0; i < classes.Size(); i++)
+        // one element per element type and region (a plain scan: the element-class table would cost O(N)
+        // vertex sorting after every refinement)
+        size_t nregions = ma->GetNRegions(vb);
+        constexpr size_t ntypes = 64;   // ngfem::ELEMENT_TYPE values are < 64
+        Array<bool> seen(ntypes * (nregions+1));
+        seen = false;
+        for (size_t nr = 0; nr < ma->GetNE(vb); nr++)
           {
-            seen.SetSize0();
-            for (auto nr : classes[i])
+            // assembly loops skip elements the space is not defined on
+            ElementId ei(vb, nr);
+            if (!DefinedOn(ei)) continue;
+            if (!all_elements)
               {
-                // assembly loops skip elements the space is not defined on
-                ElementId ei(vb, nr);
-                if (!DefinedOn(ei)) continue;
-                int index = ma->GetElIndex(ei);
-                if (!all_elements)
-                  {
-                    if (seen.Contains(index)) continue;
-                    seen.Append(index);
-                  }
-                HeapReset hr(lh);
-                const FiniteElement & fel = GetFE (ei, lh);
-                GetDofNrs (ei, dnums);
-                if (fel.GetNDof() != dnums.Size())
-                  throw Exception (string(GetClassName()) + ": inconsistent number of degrees of freedom on " +
-                                   ToString(ma->GetElType(ei)) + " (" + ToString(vb) + ") elements, the element has " +
-                                   ToString(fel.GetNDof()) + ", the space provides " + ToString(dnums.Size()));
+                size_t index = min(size_t(ma->GetElIndex(ei)), nregions);
+                size_t key = min(size_t(ma->GetElType(ei)), ntypes-1) * (nregions+1) + index;
+                if (seen[key]) continue;
+                seen[key] = true;
               }
+            HeapReset hr(lh);
+            const FiniteElement & fel = GetFE (ei, lh);
+            GetDofNrs (ei, dnums);
+            if (fel.GetNDof() != dnums.Size())
+              throw Exception (string(GetClassName()) + ": inconsistent number of degrees of freedom on " +
+                               ToString(ma->GetElType(ei)) + " (" + ToString(vb) + ") elements, the element has " +
+                               ToString(fel.GetNDof()) + ", the space provides " + ToString(dnums.Size()));
           }
       }
     dofcheck_meshstamp[vb] = stamp;

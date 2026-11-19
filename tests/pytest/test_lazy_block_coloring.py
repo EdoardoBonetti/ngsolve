@@ -20,11 +20,10 @@ ELTIMER = "FESpace - element coloring"
 
 
 def coloring_time(name=TIMER):
-    """accumulated time of a colouring timer (NGSolve timers do not record counts); changes iff it ran"""
-    for t in Timers():
-        if t["name"] == name:
-            return t["time"]
-    return 0.0
+    """accumulated time of a colouring timer (NGSolve timers do not record counts); changes iff it ran.
+    The block colouring counts its full and its incremental build."""
+    names = (name, TIMER + ", incremental") if name == TIMER else (name,)
+    return sum(t["time"] for t in Timers() if t["name"] in names)
 
 
 def refine_corner(mesh, times):

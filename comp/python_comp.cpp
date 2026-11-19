@@ -1353,6 +1353,20 @@ VOL_or_BND : ngsolve.comp.VorB
 
 )raw_string"))
 
+    .def("_CheckBlockColoring", [](shared_ptr<FESpace> self)
+         {
+           return self->CheckBlockColoring (VOL);
+         }, "test hook: the volume element blocks and their coloring are valid for the current dofs")
+    .def("_LastBlockBuild", [](shared_ptr<FESpace> self)
+         {
+           auto [incremental, moved] = self->LastBlockBuild();
+           py::dict d;
+           d["incremental"] = incremental;
+           d["moved"] = moved;
+           d["nblocks"] = self->ElementBlocks(VOL).Size();
+           d["ncolors"] = self->BlockColoring(VOL).Size();
+           return d;
+         }, "test hook: whether the last block coloring was built incrementally, elements put into new blocks")
     .def("_CheckDofConsistency", [](shared_ptr<FESpace> self, VorB vb)
          {
            self->CheckDofConsistency (vb, true);

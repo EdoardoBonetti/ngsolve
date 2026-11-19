@@ -90,6 +90,8 @@ namespace ngcomp
     template <ELEMENT_TYPE ET>
       FiniteElement & T_GetCD2FE(int elnr, Allocator & alloc) const;
     virtual void GetDofNrs (ElementId ei, Array<DofId> & dnums) const override;
+    /// every vertex of an element carries a dof: elements conflict iff they share a vertex
+    virtual bool BlockConflictsByVertices () const override { return true; }
 
     virtual void GetDofRanges (ElementId ei, Array<IntRange> & dranges) const;
 

@@ -78,6 +78,8 @@ namespace ngcomp
     virtual void GetDofRanges (ElementId ei, Array<IntRange> & dranges) const;
 
     virtual void GetDofNrs (ElementId ei, Array<DofId> & dnums) const override;
+    /// no dof is shared between elements
+    virtual bool BlockConflictsByVertices () const override { return true; }
 
     virtual void SetOrder (NodeId ni, int order) override;
     virtual int GetOrder (NodeId ni) const override;
