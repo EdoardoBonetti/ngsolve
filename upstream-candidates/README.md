@@ -342,11 +342,11 @@ quiet machine; summed over the 45 levels):
 
 At the last level (947 364 tets) the first assembly costs 0.29–0.54 s and the second 0.30–0.50 s; the colouring
 0.011–0.023 s against 0.045–0.077 s before. Matrices exact on every level (rel. diff ≤ 1.3e-15). The first assembly
-after a Refine now costs what the second does, up to ≈ 15 ms per level.
+after a Refine now costs what the second does plus 13–18 ms per level.
 
 **What stays O(N) in the fes update, and why** (profile of 15 Refines at 0.3–0.8 M tets, Mac; tensor timers):
-`H1HighOrderFESpace::Update` 2.9 s of the 5–8 s signal on tensor (used flags and orders of all edges and faces 1.9 s,
-dof tables 0.85 s, coupling types 0.1 s), L2 update, free dofs, prolongations and GridFunction updates (untimed).
+`H1HighOrderFESpace::Update` 2.9 s of the 5–8 s signal on tensor (dof tables 0.85 s, coupling types 0.1 s, the
+rest 1.9 s: used flags and orders over all elements, edges and faces, and the low-order space), L2 update, free dofs, prolongations and GridFunction updates (untimed).
 These cannot become O(changed) on their own:
 - netgen's topology update renumbers all edges and faces from scratch, so every array indexed by edge, face or dof
   (orders, used flags, first dofs, coupling types, free dofs, prolongation tables) has to be recomputed; only vertex
