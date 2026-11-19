@@ -365,6 +365,67 @@ the ring is built. 3D uniform refinement (ring 100 %) is ≈ 1.2× slower than t
 Results: `results/incremental_assembly_tensor.json` (per level and summed; `v1` = the first commit, before the
 row-merge and copy optimisations).
 
+## Incremental block colouring and a cheap dof-consistency check after a local refinement (2026-11-19; branch `feature-incremental-fes-update`)
+On top of the lazy colouring (merged as 96495910a). Commits 6f6aa2146 and 0fb70bbfb.
+
+**Incremental block colouring.** After a bisection `Refine` netgen keeps every unchanged volume element in its slot
+with the same vertex list, puts one child of a bisected element into its slot, appends the other children, and keeps
+the old vertex numbers (checked: a slot either keeps its exact vertex list or holds a child with a new vertex). For
+spaces whose dofs are shared only through common vertices (new virtual `FESpace::BlockConflictsByVertices()`: true
+for H1HighOrder, NodalFESpace, L2HighOrder, ElementFESpace and compounds of these; false for everything else,
+e.g. HCurl, periodic, number spaces):
+- `FinalizeUpdate` keeps the last built blocks and colouring, with the vertices of the elements they were built for
+  (4 ints per tet, only for spaces assembled with blocks);
+- the next build compares the element vertices slot by slot, takes the changed and appended elements out of their old
+  blocks (old blocks keep their colours: removing elements adds no conflict, unchanged elements conflict as before),
+  puts them into new blocks sorted by smallest vertex, and colours only the new blocks greedily against the colours of
+  the blocks at their vertices (vertex-element table of the topology), each vertex once per block;
+- full build when more than 30 % of the elements moved, when the blocks got too fragmented (more than twice a fresh
+  build), and for periodic meshes.
+
+**`CheckDofConsistency`** (fork, runs on the first assembly after every mesh change) built the element-class table
+(sorting the vertices of every element) only to pick one element per class and region. It now finds one element per
+element type and region with a parallel scan.
+
+Test hooks `fes._CheckBlockColoring()` (every element in one block, every block in one colour, no dof in two blocks
+of one colour) and `fes._LastBlockBuild()`. Test `tests/pytest/test_incremental_block_coloring.py` (10 cases, 27 s):
+H1 p1/p3, VectorH1 p2, L2 p1, compound, 6 levels of graded refinement towards a vertex: colouring valid, built
+incrementally, matrix equal to a fresh space and to a serial assembly on every level; two refinements and an extra
+`fes.Update()` between builds; uniform refinement falls back to a full build; H1 `definedon` one of two materials,
+refined at the interface; HCurl and periodic H1 stay on the full build. Full suite (Mac): 2360 passed, 0 failed.
+
+Measured on tensor, 8 threads, `run_localasm_cost.py --depth 45` with every full assembly done twice
+(`results/incremental_fes_update_tensor.json`; before = 96495910a installed, after = + the two commits; tensor
+under heavy load from other jobs, load 52–126, so absolute times vary by ±30 %, netgen alone 34–52 s against 24 s on a
+quiet machine; summed over the 45 levels):
+
+| | before (3 runs) | after (2 runs) |
+|---|---|---|
+| first minus second assembly after each Refine | 6.3 / 8.1 / 4.7 s | **0.81 / 0.58 s** |
+| block colouring (in the first assembly) | 1.67 / 2.44 / 1.38 s | 0.58 / 0.47 s (incremental on 41 of 45 levels) |
+| `CheckDofConsistency` | ≈ 3 s (untimed: the rest of the difference) | 0.05 / 0.04 s |
+| first / second full assembly | 19.0 / 12.7, 22.4 / 14.3, 13.7 / 9.0 s | 12.2 / 11.4, 10.0 / 9.4 s |
+| fes autoupdate signal in Refine | 7.4 / 8.7 / 5.4 s | 6.1 / 5.0 s (unchanged code) |
+
+At the last level (947 364 tets) the first assembly costs 0.29–0.54 s and the second 0.30–0.50 s; the colouring
+0.011–0.023 s against 0.045–0.077 s before. Matrices exact on every level (rel. diff ≤ 1.3e-15). The first assembly
+after a Refine now costs what the second does plus 13–18 ms per level.
+
+**What stays O(N) in the fes update, and why** (profile of 15 Refines at 0.3–0.8 M tets, Mac; tensor timers):
+`H1HighOrderFESpace::Update` 2.9 s of the 5–8 s signal on tensor (dof tables 0.85 s, coupling types 0.1 s, the
+rest 1.9 s: used flags and orders over all elements, edges and faces, and the low-order space), L2 update, free dofs, prolongations and GridFunction updates (untimed).
+These cannot become O(changed) on their own:
+- netgen's topology update renumbers all edges and faces from scratch, so every array indexed by edge, face or dof
+  (orders, used flags, first dofs, coupling types, free dofs, prolongation tables) has to be recomputed; only vertex
+  numbers and element slots survive;
+- even with stable edge/face numbers, H1's dof layout (all vertex dofs, then all edge dofs, then faces, then cells)
+  shifts every face and cell dof when edges are appended, so for order ≥ 2 the dof numbers change globally. Only
+  vertex-dof spaces (P1) have stable dof numbers.
+An O(changed) fes update needs netgen's incremental topology with stable numbering (the local-bisection work) and,
+for higher orders, a dof layout that appends new nodes' dofs.
+The "cold first element loop" seen on the Mac was the colouring itself: the element loop of the first and second
+assembly differ by the colouring time.
+
 ## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
 
 `PointBetween` re-evaluated every bisection midpoint on the OCC curve (`newp = GetPoint(t)`), whose evaluation carries

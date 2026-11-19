@@ -1,0 +1,414 @@
+{
+ "name": "incremental_fes_update_tensor",
+ "machine": "tensor",
+ "threads": 8,
+ "setup": "run_localasm_cost --depth 45 (3D graded hierarchy, 947364 tets / 164481 dofs at the end, ~25k tets changed per level), each full P1 assembly done twice per level",
+ "runs": {
+  "before1": {
+   "refine": 52.52,
+   "netgen": 45.11,
+   "fes_signal": 7.387,
+   "fes_update": 0.51,
+   "asm1": 18.987,
+   "asm2": 12.687,
+   "asm1_minus_asm2": 6.3,
+   "coloring1": 1.668,
+   "coloring2": 0.0,
+   "check1": 0,
+   "graph1": 3.731,
+   "graph2": 3.605,
+   "el1": 10.827,
+   "el2": 9.054,
+   "incremental_levels": 0,
+   "levels": 45,
+   "coloring_full": 1.6685,
+   "coloring_incremental": 0.0,
+   "incremental_greedy": 0.0,
+   "h1_update": 2.7542,
+   "l2_update": 0.0,
+   "wall_s": 300.728,
+   "load_avg": [
+    93.39,
+    93.15,
+    94.65
+   ],
+   "max_rel_diff": 1.275071518021311e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-541-g96495910a",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.7704,
+     "t2": 0.5541,
+     "col1": 0.0737,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 926244,
+     "t1": 0.8356,
+     "t2": 0.5282,
+     "col1": 0.0718,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 947364,
+     "t1": 0.8455,
+     "t2": 0.5389,
+     "col1": 0.0767,
+     "check1": 0,
+     "incremental": null
+    }
+   ]
+  },
+  "before2": {
+   "refine": 60.649,
+   "netgen": 51.922,
+   "fes_signal": 8.665,
+   "fes_update": 0.607,
+   "asm1": 22.411,
+   "asm2": 14.294,
+   "asm1_minus_asm2": 8.117,
+   "coloring1": 2.441,
+   "coloring2": 0.0,
+   "check1": 0,
+   "graph1": 4.817,
+   "graph2": 4.469,
+   "el1": 12.92,
+   "el2": 9.766,
+   "incremental_levels": 0,
+   "levels": 45,
+   "coloring_full": 2.4433,
+   "coloring_incremental": 0.0,
+   "incremental_greedy": 0.0,
+   "h1_update": 3.475,
+   "l2_update": 0.0,
+   "wall_s": 376.142,
+   "load_avg": [
+    126.16,
+    113.24,
+    104.13
+   ],
+   "max_rel_diff": 1.246140351104105e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-541-g96495910a",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 1.4217,
+     "t2": 1.0608,
+     "col1": 0.1105,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 926244,
+     "t1": 0.9062,
+     "t2": 0.603,
+     "col1": 0.1003,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 947364,
+     "t1": 1.748,
+     "t2": 0.971,
+     "col1": 0.4623,
+     "check1": 0,
+     "incremental": null
+    }
+   ]
+  },
+  "before3": {
+   "refine": 39.271,
+   "netgen": 33.812,
+   "fes_signal": 5.428,
+   "fes_update": 0.427,
+   "asm1": 13.669,
+   "asm2": 8.981,
+   "asm1_minus_asm2": 4.688,
+   "coloring1": 1.379,
+   "coloring2": 0.0,
+   "check1": 0,
+   "graph1": 2.739,
+   "graph2": 2.61,
+   "el1": 7.833,
+   "el2": 6.345,
+   "incremental_levels": 0,
+   "levels": 45,
+   "coloring_full": 1.3803,
+   "coloring_incremental": 0.0,
+   "incremental_greedy": 0.0,
+   "h1_update": 2.0219,
+   "l2_update": 0.0,
+   "wall_s": 234.713,
+   "load_avg": [
+    53.65,
+    74.29,
+    88.56
+   ],
+   "max_rel_diff": 1.2277073605872076e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-541-g96495910a",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.4077,
+     "t2": 0.2662,
+     "col1": 0.0449,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 926244,
+     "t1": 0.4545,
+     "t2": 0.2931,
+     "col1": 0.0479,
+     "check1": 0,
+     "incremental": null
+    },
+    {
+     "ne": 947364,
+     "t1": 0.4104,
+     "t2": 0.2805,
+     "col1": 0.0464,
+     "check1": 0,
+     "incremental": null
+    }
+   ]
+  },
+  "after1": {
+   "refine": 55.374,
+   "netgen": 47.798,
+   "fes_signal": 7.475,
+   "fes_update": 0.567,
+   "asm1": 15.304,
+   "asm2": 14.11,
+   "asm1_minus_asm2": 1.194,
+   "coloring1": 1.065,
+   "coloring2": 0.0,
+   "check1": 0.456,
+   "graph1": 4.011,
+   "graph2": 4.183,
+   "el1": 10.785,
+   "el2": 9.879,
+   "incremental_levels": 41,
+   "levels": 45,
+   "coloring_full": 0.0178,
+   "coloring_incremental": 1.0491,
+   "incremental_greedy": 0.6389,
+   "h1_update": 2.8515,
+   "l2_update": 0.0,
+   "wall_s": 341.125,
+   "load_avg": [
+    115.13,
+    104.19,
+    98.77
+   ],
+   "max_rel_diff": 1.2971911548835108e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-542-gb11b89c7e",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.7427,
+     "t2": 0.8117,
+     "col1": 0.0366,
+     "check1": 0.0198,
+     "incremental": true
+    },
+    {
+     "ne": 926244,
+     "t1": 0.6951,
+     "t2": 1.1316,
+     "col1": 0.0354,
+     "check1": 0.0209,
+     "incremental": true
+    },
+    {
+     "ne": 947364,
+     "t1": 0.7473,
+     "t2": 0.6126,
+     "col1": 0.0352,
+     "check1": 0.0216,
+     "incremental": true
+    }
+   ]
+  },
+  "after2": {
+   "refine": 53.271,
+   "netgen": 45.466,
+   "fes_signal": 7.738,
+   "fes_update": 0.55,
+   "asm1": 14.801,
+   "asm2": 12.93,
+   "asm1_minus_asm2": 1.871,
+   "coloring1": 1.133,
+   "coloring2": 0.0,
+   "check1": 0.451,
+   "graph1": 3.881,
+   "graph2": 3.811,
+   "el1": 10.401,
+   "el2": 9.077,
+   "incremental_levels": 41,
+   "levels": 45,
+   "coloring_full": 0.0189,
+   "coloring_incremental": 1.1162,
+   "incremental_greedy": 0.6863,
+   "h1_update": 2.9237,
+   "l2_update": 0.0,
+   "wall_s": 324.143,
+   "load_avg": [
+    90.26,
+    102.74,
+    102.77
+   ],
+   "max_rel_diff": 1.2546667459252338e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-542-gb11b89c7e",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.5859,
+     "t2": 0.5365,
+     "col1": 0.0325,
+     "check1": 0.018,
+     "incremental": true
+    },
+    {
+     "ne": 926244,
+     "t1": 0.5865,
+     "t2": 0.4706,
+     "col1": 0.0397,
+     "check1": 0.0246,
+     "incremental": true
+    },
+    {
+     "ne": 947364,
+     "t1": 0.5723,
+     "t2": 0.5113,
+     "col1": 0.0262,
+     "check1": 0.0119,
+     "incremental": true
+    }
+   ]
+  },
+  "after3": {
+   "refine": 46.806,
+   "netgen": 40.678,
+   "fes_signal": 6.101,
+   "fes_update": 0.499,
+   "asm1": 12.233,
+   "asm2": 11.419,
+   "asm1_minus_asm2": 0.814,
+   "coloring1": 0.575,
+   "coloring2": 0.0,
+   "check1": 0.054,
+   "graph1": 3.379,
+   "graph2": 3.329,
+   "el1": 8.769,
+   "el2": 8.061,
+   "incremental_levels": 41,
+   "levels": 45,
+   "coloring_full": 0.0148,
+   "coloring_incremental": 0.5607,
+   "incremental_greedy": 0.2011,
+   "h1_update": 2.4297,
+   "l2_update": 0.0,
+   "wall_s": 261.068,
+   "load_avg": [
+    85.95,
+    88.53,
+    95.5
+   ],
+   "max_rel_diff": 1.179255317549245e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-543-g3d218ff6d",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.466,
+     "t2": 0.4224,
+     "col1": 0.0194,
+     "check1": 0.0021,
+     "incremental": true
+    },
+    {
+     "ne": 926244,
+     "t1": 0.4718,
+     "t2": 0.4836,
+     "col1": 0.0202,
+     "check1": 0.0021,
+     "incremental": true
+    },
+    {
+     "ne": 947364,
+     "t1": 0.5395,
+     "t2": 0.4955,
+     "col1": 0.023,
+     "check1": 0.0023,
+     "incremental": true
+    }
+   ]
+  },
+  "after4": {
+   "refine": 39.428,
+   "netgen": 34.375,
+   "fes_signal": 5.042,
+   "fes_update": 0.398,
+   "asm1": 9.956,
+   "asm2": 9.372,
+   "asm1_minus_asm2": 0.584,
+   "coloring1": 0.473,
+   "coloring2": 0.0,
+   "check1": 0.043,
+   "graph1": 2.741,
+   "graph2": 2.698,
+   "el1": 7.153,
+   "el2": 6.656,
+   "incremental_levels": 41,
+   "levels": 45,
+   "coloring_full": 0.0132,
+   "coloring_incremental": 0.4601,
+   "incremental_greedy": 0.1657,
+   "h1_update": 1.9772,
+   "l2_update": 0.0,
+   "wall_s": 216.145,
+   "load_avg": [
+    76.26,
+    71.83,
+    84.07
+   ],
+   "max_rel_diff": 1.25223788648292e-15,
+   "ndof": 164481,
+   "ngsolve": "6.2.2608-543-g3d218ff6d",
+   "last_levels": [
+    {
+     "ne": 905124,
+     "t1": 0.5093,
+     "t2": 0.4811,
+     "col1": 0.0182,
+     "check1": 0.002,
+     "incremental": true
+    },
+    {
+     "ne": 926244,
+     "t1": 0.4199,
+     "t2": 0.3938,
+     "col1": 0.0127,
+     "check1": 0.0019,
+     "incremental": true
+    },
+    {
+     "ne": 947364,
+     "t1": 0.2926,
+     "t2": 0.2968,
+     "col1": 0.0113,
+     "check1": 0.0011,
+     "incremental": true
+    }
+   ]
+  }
+ }
+}

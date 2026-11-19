@@ -249,6 +249,13 @@ ANY                  1 1 1 1 | 15
     mutable std::atomic<int> block_state[4] = { BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE, BLOCKS_NONE };
     mutable std::mutex block_mutex;
     void BuildElementBlocks (VorB vb) const;
+    /// vertices and blocks of the last block coloring, kept for the incremental update after mesh.Refine
+  public:
+    struct BlockBuildState;   // defined in fespace.cpp
+  protected:
+    mutable unique_ptr<BlockBuildState> block_build_state;
+    /// drop the tables (FinalizeUpdate); the last built ones are kept in block_build_state
+    void InvalidateElementBlocks ();
     /// no element blocks: IterateElements uses element_coloring (for elements that are not mesh elements)
     void ClearElementBlocks ();
     Table<int> facet_coloring;  // elements on facet in own colors (DG)
@@ -320,6 +327,14 @@ ANY                  1 1 1 1 | 15
     /// blocks of elements and their coloring, built on the first call after FinalizeUpdate
     const Table<int> & ElementBlocks(VorB vb = VOL) const;
     const Table<int> & BlockColoring(VorB vb = VOL) const;
+    /** Two elements share a dof only if they share a vertex, and two elements that are unchanged by a
+        refinement (same vertices) share a dof after it iff they did before. Allows the incremental
+        block coloring after mesh.Refine (bisection keeps unchanged elements in their slots). */
+    virtual bool BlockConflictsByVertices () const { return false; }
+    /// test hook: every element in one block, every block in one color, no dof in two blocks of one color (O(N))
+    bool CheckBlockColoring (VorB vb = VOL) const;
+    /// was the last block coloring built incrementally, and how many elements went into new blocks
+    std::tuple<bool,size_t> LastBlockBuild () const;
 
     const Table<int> & FacetColoring() const;
     
@@ -1064,6 +1079,8 @@ ANY                  1 1 1 1 | 15
     NodalFESpace (shared_ptr<MeshAccess> ama, const Flags & flags, bool parseflags=false);
     ///
     virtual ~NodalFESpace ();
+    /// dofs on vertices (and edges): elements conflict only through common vertices (low-order space of H1)
+    virtual bool BlockConflictsByVertices () const override { return true; }
 
     ///
     virtual string GetClassName () const override
@@ -1158,6 +1175,8 @@ ANY                  1 1 1 1 | 15
 
     ///
     ~ElementFESpace ();
+    /// no dof is shared between elements (low-order space of L2)
+    virtual bool BlockConflictsByVertices () const override { return true; }
 
     virtual string GetClassName () const override
     {
@@ -1231,6 +1250,12 @@ ANY                  1 1 1 1 | 15
     bool all_the_same;
     bool do_subspace_update = true;
   public:
+    virtual bool BlockConflictsByVertices () const override
+    {
+      for (auto & space : spaces)
+        if (!space->BlockConflictsByVertices()) return false;
+      return spaces.Size() > 0;
+    }
     /// generates a compound space.
     /// components will be added later
     CompoundFESpace (shared_ptr<MeshAccess> ama,
