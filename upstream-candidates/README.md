@@ -48,6 +48,7 @@ Every result is a JSON in `results/` with wall time, peak memory, machine, threa
 | Edge form with `EdgeFaceTangentialVectors` | VectorH1 p = 3, 137k dofs, `bench_simd_edgeface.py` | 0.172 s (scalar fallback) | 0.106 s (SIMD) | **1.6×**, identical matrix |
 | Complex system, real BDDC preconditioner | 62,821 dofs, GMRES, `bench_complex_precond.py` | raises `SparseCholesky::MultAdd: illegal combination of scalar types` | 17 iterations, true residual 2.8e-11 | works vs. does not |
 | `mesh.Refine()` (netgen cluster update skipped) | 3D, `bench_refine.py` | 1.42 s (3.2 M tets), 15.07 s (20.4 M) | 1.36 s, 14.58 s | 3–4 % |
+| `mesh.Refine()` in an adaptive loop (netgen local bisection) | 3D graded, 45 levels to 947k tets, ≈ 25k changed per level, `bench_local_bisection.py` | netgen 8.14 s (Mac), 29.5 s (tensor) | 1.01 s, 3.39 s; per graded level at 12.8M tets 16.5 s → 0.27 s | **8–9×**, 60× per level at 12.8M |
 
 Notes on the numbers:
 - Field lines: the traced length agrees (1429.105 vs 1428.993); the fork has 3.6 % more segments because
@@ -297,6 +298,97 @@ Matrices exact (incremental vs. full assembly: max rel. diff 1.3e-15 on every le
 changes netgen's bisection and topology rebuild (≈ 25 s) are 88 % of `Refine`; the remaining 3.4 s of the fes signal
 (dof tables, free dofs, GridFunction updates, ...) are not split further. Incremental block colouring (only the blocks of new
 elements) is not done: the colouring costs 1 s over all 45 levels, about 4 % of what netgen takes on the same levels.
+
+## netgen: bisection and topology update in O(#changed elements) (2026-11-19; netgen branch `feature-local-bisection`)
+`mesh.Refine()` with marked elements cost O(N) per level in netgen, whatever the number of marks:
+`Refinement::Bisect` (`libsrc/meshing/bisect.cpp`) swept all tets in every bisection round (bisect loop,
+`MarkHangingTets` with 6 hash lookups per tet), sized its cut-edge hash table by the whole mesh, copied every tet and
+surface element back into the mesh, and `MeshTopology::Update` rebuilt the edges, faces and vertex tables from scratch
+(74 % of netgen's part). In an adaptive loop that changes 0.2–3 % of the mesh per level this is most of `Refine`.
+
+Change (netgen 452af26f on fe3ecde8, plus f636f652: the marks scan writes only the flagged tets; NGSolve side: this
+branch only bumps the submodule and adds the test, the benchmark and the results):
+- `BisectLocal`: the same rounds in the same order as the sweep (ascending element numbers), so the new points, the
+  children and their slots are identical, but it visits only the marked tets, the children of the round, and the tets
+  at the edges cut since the last check (found by intersecting the two sorted vertex-to-element rows of the up-to-date
+  topology, plus an array-indexed map of the slots written in this call). It writes back only the changed slots and
+  the appended children and passes the changed slots, with their old vertices, to the topology. Used for pure tet
+  meshes with trig surfaces, no identifications, no hp/p refinement, one rank, from the second refinement on, and if at
+  most 10 % of the tets are marked (`NETGEN_BISECT_LOCAL_MAXFRAC`; a near-uniform refinement is faster on the parallel
+  full path). Otherwise the old sweep runs; `NETGEN_BISECT_FULL=1` forces it (A/B switch).
+- `MeshTopology::UpdateLocal`: the vertex-to-element / surface element / segment tables are growable CSR tables
+  (`GrowTable`, slack per row); only the touched rows change. The edges and faces of the changed and new elements are
+  looked up (in parallel) in tables keyed by their largest vertex with the other vertices inline (a row stops growing
+  once its vertex exists; keyed by the smallest vertex, the coarse vertices at a singularity collect every retired
+  edge and face). New edges and faces are appended sorted by their vertices: the numbers the full update gives them,
+  including the edges between the parents of new points (cut in a later round of the same call, they belong to no
+  final element). Element edge/face numbers, `face2surfel`, `edge2segment` and `surf2volelement` are updated for the
+  touched elements only. Full update when parent-edge/face tables are enabled (HDiv/facet prolongation), with MPI, or
+  when the tables do not match the old mesh.
+- `AnisotropicClusters` are built on first use after a topology change, not in every `UpdateTopology` (O(N) each).
+- `Mesh::UpdateTopology` computes the number of vertices only if the topology is out of date (the second call from
+  `Ngx_Mesh::Refine` did an O(N) reduction for nothing).
+Header changes (`MeshTopology`, `AnisotropicClusters`): NGSolve and add-ons must be rebuilt against them.
+
+What NGSolve relies on, and why it still holds: old edges and faces keep their numbers and new ones are appended in
+sorted order (as before: H1/HCurl/HDiv dof numbering by edge/face, `GetParentVertices`/`mlbetweennodes` for P1
+prolongation, parent elements for high-order prolongation); `GetVertexElements` rows stay sorted; `GetParentEdges` /
+`GetParentFaces` (HDiv, facet spaces) force the full update.
+
+Test: `tests/pytest/test_local_bisection.py` (7 cases, 10 s on the Mac): six meshes/markings (structured graded
+towards the centre, the same with `onlyonce`, random marks, CSG and OCC cubes refined at a boundary face — surface
+triangles and segments —, CSG after a uniform step), each refined twice in one process, with the old sweep and with
+the local path on every level; after every level both have the same elements and materials in the same slots, surface
+elements, segments, points, parent elements, parent surface elements, parent vertices, edge and face vertex lists and
+element-to-edge/face tables. A seventh case checks that the local path really runs (and the 10 % switch); 7/7 on the
+Mac and on tensor (452af26f and f636f652). Full NGSolve suite on the new build (Mac, 452af26f): 2357 passed, 58 skipped,
+2 xfailed, 0 failed (10 min). netgen's own pytest: 247 passed, 85 skipped (test_occ, test_csg2d not collected: they need
+the `pytest_check` module, not installed here).
+
+Benchmark `bench_local_bisection.py`: the graded hierarchy of the local-assembly study without the PDE (structured
+(−1/2,1/2)³ mesh, 8³ cubes, each level bisects every tet with a vertex within 2h of the centre; 45 levels, 947 364 tets
+and 164 481 vertices at the end, ≈ 25 000 tets new or changed per level), autoupdate H1 P1, summed over the levels
+(`results/local_bisection_L45_u0_*.json`):
+
+| summed over 45 levels | Mac, old sweep (8 thr.) | Mac, local (8 / 1 thr.) | tensor, old sweep | tensor, local |
+|---|---|---|---|---|
+| netgen part of `Refine` | 8.14 s | **1.01 / 1.22 s** | 29.5 s (base build 31.2 s) | **3.39 s** |
+| of it topology update | 6.15 s | 0.54 / 0.67 s | 21.5 s | 1.91 s |
+| of it bisection rounds (hanging check) | 1.11 s (`Bisect 1`) | 0.37 (0.29) s | 5.15 s | 1.05 (0.70) s |
+| whole `Refine` (with the H1 autoupdate) | 8.85 s | 1.70 / 2.67 s | 31.2 s | 5.69 s |
+| peak memory (process) | 1089 MB | 1624 / 1615 MB | 527 MB | 603 MB |
+
+Mac M1 Max, load ≈ 20 (other jobs); tensor 8 threads, load 60–65 (old sweep and local of the same build, run back to
+back). A later pair at load 28: old sweep 25.9 s, local 2.68 s (9.7×); the fes autoupdate is the same in both
+(1.54 / 1.57 s), also with `numactl --interleave=all`. The local path keeps more memory: the lookup tables (≈ 12 bytes
+per edge and face), slack in the vertex rows, and arrays that grow by doubling instead of being rebuilt to size.
+What is left per level is O(#changed) (Mac profile: the sort of the new faces and edges, the cut-edge hash lookups of
+the hanging check, the slot lists) plus a few O(N) passes that cost little: the scan of the refinement flags, one
+`ComputeNVertices`, `CalcSurfacesOfNode`, `RebuildSurfaceElementLists` (surface only). f636f652 drops the largest
+one (the marks scan wrote `marked = 0` into every tet): Mac 1.01 → 0.89 s.
+
+In the AFEM study's own script (`run_localasm_cost`: H1 P1 + autoupdate L2 P0, full and incremental P1 assembly every
+level; tensor, 8 threads; before = the same NGSolve with netgen fe3ecde8; summary `results/local_bisection_localasm_tensor.json`):
+
+| | 164k dofs, 45 graded levels: before | after | before (2nd) | after (2nd, f636f652) | 2.2M dofs (4 uniform + 15 graded): before | after |
+|---|---|---|---|---|---|---|
+| `Refine`, all levels | 29.3 s | 9.6 s | 31.5 s | 8.2 s | 254.6 s | 69.9 s |
+| netgen part | 25.4 s | **3.5 s** | 27.4 s | **3.3 s** | 205.7 s | **21.6 s** |
+| of it topology | 18.9 s | 1.9 s | 20.6 s | 1.8 s | 114.6 s | 9.7 s |
+| netgen, graded levels only | = | = | = | = | 192.7 s | **8.3 s** |
+| netgen, last level | 1.18 s | 0.074 s | | | 16.5 s | 0.27 s |
+| fes autoupdate signal | 3.9 s | 6.1 s | 4.1 s | 4.9 s | 48.7 s | 48.1 s |
+| full assembly | 10.3 s | 15.8 s | 11.1 s | 12.6 s | 112.2 s | 113.6 s |
+| peak memory | 1.1 GB | 1.2 GB | | | 31.8 GB | 31.7 GB |
+
+Matrices exact in every run (incremental vs full ≤ 1.3e-15, same pattern). Load 30–60 (shared machine). At 2.2M dofs
+the uniform steps take the full path (12.1 s for the step to 12.6M tets) and the first graded level after them 4.0 s
+(the lookup tables are built once after a full update); every later graded level 0.24–0.36 s instead of 11–17 s.
+Open point: at 164k dofs the NGSolve-side times are higher after (fes signal +0.8 s, full assembly +1.5 s in the 2nd
+pair). The same build with `NETGEN_BISECT_FULL=1` gives 4.35 s / 11.3 s, so part of it comes with the local path; at
+2.2M dofs and on the Mac there is no such difference. Not explained yet; a guess is memory placement on this 4-socket
+machine (the local path grows the element and topology arrays by single-threaded copies, the full path refills them
+in parallel). The net gain is 21–24 s of 30 s at 164k.
 
 ## netgen: `GeometryEdge::PointBetween` noise under deep bisection (branch `fix-pointbetween-deep-bisection`, netgen submodule)
 
