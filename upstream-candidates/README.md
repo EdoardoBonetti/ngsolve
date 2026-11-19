@@ -342,7 +342,7 @@ triangles and segments —, CSG after a uniform step), each refined twice in one
 the local path on every level; after every level both have the same elements and materials in the same slots, surface
 elements, segments, points, parent elements, parent surface elements, parent vertices, edge and face vertex lists and
 element-to-edge/face tables. A seventh case checks that the local path really runs (and the 10 % switch); 7/7 on the
-Mac and on tensor (452af26f and f636f652). Full NGSolve suite on the new build (Mac, 452af26f): 2357 passed, 58 skipped,
+Mac and on tensor (452af26f and f636f652). Full NGSolve suite on the new build (Mac, 452af26f and 7c4f1b05): 2357 passed, 58 skipped,
 2 xfailed, 0 failed (10 min). netgen's own pytest: 247 passed, 85 skipped (test_occ, test_csg2d not collected: they need
 the `pytest_check` module, not installed here).
 
@@ -367,6 +367,12 @@ What is left per level is O(#changed) (Mac profile: the sort of the new faces an
 the hanging check, the slot lists) plus a few O(N) passes that cost little: the scan of the refinement flags, one
 `ComputeNVertices`, `CalcSurfacesOfNode`, `RebuildSurfaceElementLists` (surface only). f636f652 drops the largest
 one (the marks scan wrote `marked = 0` into every tet): Mac 1.01 → 0.89 s.
+
+2D and the full path (7c4f1b05): `Bisect` renumbered the new points for periodic consistency also on meshes without
+identifications, where the order is the identity (a map entry per new point and a pass over all elements); now skipped
+then. 2D L-shape AFEM loop (P1, θ = 0.5, MRC, Mac, 8 threads, to 1.88e6 dofs in 21 levels): refine 7.62 → 5.97 s,
+same mesh as the old code over 10 levels (elements, segments, points, parents). The local path itself is 3D only; in
+that 2D run the mesh grows 1.73× per level, so ~42 % of the elements are new on every level anyway.
 
 In the AFEM study's own script (`run_localasm_cost`: H1 P1 + autoupdate L2 P0, full and incremental P1 assembly every
 level; tensor, 8 threads; before = the same NGSolve with netgen fe3ecde8; summary `results/local_bisection_localasm_tensor.json`):
