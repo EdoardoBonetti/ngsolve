@@ -328,7 +328,7 @@ namespace ngcomp
        to recompute are more than max_fraction of all elements (then the full assembly is cheaper).
     */
     virtual void AssembleIncremental (LocalHeap & lh, optional<FlatArray<int>> changed = nullopt,
-                                      bool check_coefficients = true, double max_fraction = 0.5);
+                                      bool check_coefficients = true, double max_fraction = 0.9);
     const IncrementalInfo & GetIncrementalInfo () const { return incr_info; }
     /// why this form and space cannot be assembled incrementally ("" if they can)
     virtual string IncrementalAssemblyUnsupported (bool check_coefficients) const;
@@ -707,7 +707,7 @@ namespace ngcomp
     void CalcElementMatrices (VorB vb, FlatArray<int> elnrs, LocalHeap & lh,
                               const std::function<void(size_t, FlatArray<DofId>, FlatMatrix<SCAL>, LocalHeap&)> & func);
     virtual void AssembleIncremental (LocalHeap & lh, optional<FlatArray<int>> changed = nullopt,
-                                      bool check_coefficients = true, double max_fraction = 0.5) override;
+                                      bool check_coefficients = true, double max_fraction = 0.9) override;
   protected:
     ///
     virtual void DoAssemble (LocalHeap & lh) override;

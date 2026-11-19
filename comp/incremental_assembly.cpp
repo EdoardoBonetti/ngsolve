@@ -356,6 +356,15 @@ namespace ngcomp
       }
     incr_info.changed = children.Size();      // order: as found (deterministic), no sort needed
     tid_children.Stop();
+    if (children.Size() > max_fraction * ne)   // the ring contains the changed elements: decide before building it
+      {
+        tid.Stop();
+        size_t nch = children.Size();
+        full ("the changed elements (" + ToString(nch) + ") are more than max_fraction = " + ToString(max_fraction) +
+              " of all " + ToString(ne) + " elements: the full assembly is cheaper");
+        incr_info.changed = nch;
+        return;
+      }
     tid_rows.Start();
 
     // rebuilt rows: the dofs of the changed elements; and their vertices (parallel, atomic claims)

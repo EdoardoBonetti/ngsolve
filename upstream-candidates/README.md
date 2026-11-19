@@ -311,7 +311,7 @@ Change (three pieces, `linalg/sparsematrix.cpp`, `comp/incremental_assembly.cpp`
   integrators, in element dofs as `AddElementMatrix` gets them), threaded over the list only. Python
   `BilinearForm.ElementMatricesCOO(elements, vb=VOL)`.
 - `BilinearForm::AssembleIncremental(lh, changed, check_coefficients, max_fraction)`, Python
-  `a.AssembleIncremental(changed=None, check_coefficients=True, max_fraction=0.5)` and `a.incremental_info`: after one
+  `a.AssembleIncremental(changed=None, check_coefficients=True, max_fraction=0.9)` and `a.incremental_info`: after one
   refinement, the rows of the dofs of the changed elements are rebuilt from the element matrices of every element
   touching them (the "ring": the vertex patches of the changed elements), and every other row is copied. Exact: it
   forms the same sums as the full assembly, in a fixed (element-number) order. The changed elements come from netgen's
@@ -356,6 +356,12 @@ update in place (rows with slack, or reuse the buffers of the previous matrix wh
 transparent huge pages for the matrix arrays (tensor runs THP in `madvise` mode). The four uniform levels fall back
 to the full assembly (max_fraction). Max. rel. difference 1.8e-17 on the checked levels (every 5th and the last),
 identical pattern. First commit only (v1, load 95–100): middle 1.18 s against 18.1 s, big 2.95 s against 177 s.
+2D AFEM loop (L-shape, P1, θ = 0.5, a fast MRC solver, Mac M1 Max, 8 threads, to 1.88 M dofs in 21 levels; same
+iterates in every variant): about 60 % of the elements change per level, the ring is 65–73 %. Loop 16.8 s with
+`a.Assemble()` (assembly phase 4.2 s) → 14.8 s with `AssembleIncremental()` (assembly phase 1.8 s, 2.4× faster at
+70 % ring: it skips the graph and the colouring). With the first default max_fraction = 0.5 every level fell back
+and paid the ring for nothing (17.4 s), hence the default 0.9 and the fallback decided on the changed count before
+the ring is built. 3D uniform refinement (ring 100 %) is ≈ 1.2× slower than the full assembly and falls back.
 Results: `results/incremental_assembly_tensor.json` (per level and summed; `v1` = the first commit, before the
 row-merge and copy optimisations).
 

@@ -154,6 +154,7 @@ def test_graded_2d_stiffness_mass_x_dependent():
         info = a.incremental_info
         if uniform:      # everything changed: the full assembly is cheaper and is done
             assert not info["incremental"] and "max_fraction" in info["reason"]
+            assert info["ring"] == 0     # decided before the ring was built
         else:
             assert info["incremental"], info["reason"]
         b = BilinearForm(form)
