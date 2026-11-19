@@ -899,16 +899,22 @@ lot of new non-zero entries in the matrix!\n" << endl;
     for (int c : bcol) maxcolor = max(maxcolor, c);
     Array<int> mark(maxcolor+2+64);
     mark = -1;
+    Array<int> vmark(ma.GetNV());     // each vertex of a new block is visited once per block
+    vmark = -1;
     for (size_t b = nkb; b < nb; b++)
       {
         for (int el : newblocks[b])
           for (auto v : ma.GetElVertices(ElementId(VOL, el)))
-            for (auto el2 : ma.GetVertexElements(v))
-              {
-                int b2 = el2block[el2];
-                if (b2 >= 0 && size_t(b2) != b && bcol[b2] >= 0)
-                  mark[bcol[b2]] = b;
-              }
+            {
+              if (vmark[v] == int(b)) continue;
+              vmark[v] = b;
+              for (auto el2 : ma.GetVertexElements(v))
+                {
+                  int b2 = el2block[el2];
+                  if (b2 >= 0 && size_t(b2) != b && bcol[b2] >= 0)
+                    mark[bcol[b2]] = b;
+                }
+            }
         int c = 0;
         while (c < mark.Size() && mark[c] == int(b)) c++;
         if (c+1 >= mark.Size())
@@ -2183,20 +2189,43 @@ lot of new non-zero entries in the matrix!\n" << endl;
         // vertex sorting after every refinement)
         size_t nregions = ma->GetNRegions(vb);
         constexpr size_t ntypes = 64;   // ngfem::ELEMENT_TYPE values are < 64
-        Array<bool> seen(ntypes * (nregions+1));
-        seen = false;
-        for (size_t nr = 0; nr < ma->GetNE(vb); nr++)
+        size_t ne = ma->GetNE(vb);
+        // assembly loops skip elements the space is not defined on
+        Array<size_t> check;
+        if (all_elements)
           {
-            // assembly loops skip elements the space is not defined on
-            ElementId ei(vb, nr);
-            if (!DefinedOn(ei)) continue;
-            if (!all_elements)
+            for (size_t nr = 0; nr < ne; nr++)
+              if (DefinedOn(ElementId(vb, nr))) check.Append(nr);
+          }
+        else
+          {
+            // first element of every (type, region), found in parallel
+            size_t nkeys = ntypes * (nregions+1);
+            Array<size_t> first(nkeys);
+            first = numeric_limits<size_t>::max();
+            mutex merge;
+            ParallelForRange (ne, [&] (IntRange r)
               {
-                size_t index = min(size_t(ma->GetElIndex(ei)), nregions);
-                size_t key = min(size_t(ma->GetElType(ei)), ntypes-1) * (nregions+1) + index;
-                if (seen[key]) continue;
-                seen[key] = true;
-              }
+                Array<size_t> myfirst(nkeys);
+                myfirst = numeric_limits<size_t>::max();
+                for (size_t nr : r)
+                  {
+                    ElementId ei(vb, nr);
+                    size_t index = min(size_t(ma->GetElIndex(ei)), nregions);
+                    size_t key = min(size_t(ma->GetElType(ei)), ntypes-1) * (nregions+1) + index;
+                    if (myfirst[key] != numeric_limits<size_t>::max() || !DefinedOn(ei)) continue;
+                    myfirst[key] = nr;
+                  }
+                lock_guard<mutex> guard(merge);
+                for (size_t k = 0; k < nkeys; k++)
+                  first[k] = min(first[k], myfirst[k]);
+              });
+            for (size_t f : first)
+              if (f != numeric_limits<size_t>::max()) check.Append(f);
+          }
+        for (size_t nr : check)
+          {
+            ElementId ei(vb, nr);
             HeapReset hr(lh);
             const FiniteElement & fel = GetFE (ei, lh);
             GetDofNrs (ei, dnums);
