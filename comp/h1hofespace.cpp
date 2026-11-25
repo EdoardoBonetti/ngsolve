@@ -1310,17 +1310,6 @@ into the wirebasket.
   }
 
   
-  // one bit per vertex pair
-  template <typename TV>
-  static int VertexOrderClass (const TV & vnums)
-  {
-    int cls = 0, bit = 0;
-    for (int i = 0; i < vnums.Size(); i++)
-      for (int j = i+1; j < vnums.Size(); j++, bit++)
-        if (vnums[i] > vnums[j]) cls |= 1 << bit;
-    return cls;
-  }
-
   Timer tgetfe("H1FESpace::GetFE");
   FiniteElement & H1HighOrderFESpace :: GetFE (ElementId ei, Allocator & alloc) const
   {
@@ -1346,12 +1335,13 @@ into the wirebasket.
           {
             // same basis as H1HighOrderFE
             auto vnums = ngel.Vertices();
-            std::atomic<double*> * slot = ei.IsVolume() ?
-              &dual_inverse[eltype == ET_TRIG ? 0 : 2][VertexOrderClass(vnums)] : nullptr;
+            // the table of the element type; the element picks the vertex-order class itself
+            std::atomic<double*> * table = ei.IsVolume() ?
+              dual_inverse[eltype == ET_TRIG ? 0 : 2] : nullptr;
             auto init = [&] (auto * fe) -> FiniteElement&
             {
               fe -> SetVertexNumbers (vnums);
-              fe -> SetDualInverse (slot);
+              fe -> SetDualInverse (table);
               return *fe;
             };
             if (eltype == ET_TRIG)

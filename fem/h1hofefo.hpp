@@ -59,7 +59,10 @@ namespace ngfem
     H1HighOrderFEFO<ET_TRIG, ORDER> * SetVertexNumbers (FlatArray<int> avnums) override
     { return SetVertexNumbers<FlatArray<int>> (avnums); }
 
-    void SetDualInverse (std::atomic<double*> * slot) { dual_inverse = slot; }
+    // the space's table of cached D^-1, one slot per vertex-order class; Generic() hands it on and
+    // H1HighOrderFE picks the slot from the vertex numbers it carries then (a wrapper space such as
+    // PeriodicFESpace may renumber them after GetFE)
+    void SetDualInverse (std::atomic<double*> * table) { dual_inverse = table; }
 
     // duality by the generic element
     H1HighOrderFE<ET_TRIG> Generic () const
@@ -125,7 +128,10 @@ namespace ngfem
     H1HighOrderFEFO<ET_TET, ORDER> * SetVertexNumbers (FlatArray<int> avnums) override
     { return SetVertexNumbers<FlatArray<int>> (avnums); }
 
-    void SetDualInverse (std::atomic<double*> * slot) { dual_inverse = slot; }
+    // the space's table of cached D^-1, one slot per vertex-order class; Generic() hands it on and
+    // H1HighOrderFE picks the slot from the vertex numbers it carries then (a wrapper space such as
+    // PeriodicFESpace may renumber them after GetFE)
+    void SetDualInverse (std::atomic<double*> * table) { dual_inverse = table; }
 
     // duality by the generic element
     H1HighOrderFE<ET_TET> Generic () const
