@@ -596,6 +596,32 @@ bugs above (`fix-hcurl-refined-space`, `fix-keep-internal-operators-error`), the
 GitHub PR NGSolve/ngsolve#102 (left untouched); the netgen field-lines MR replaces the loop of Schöberl's 2231ddaf
 (5 days old), worth asking him first.
 
+## Stack update 2026-11-25: GitLab master merged (variable H1 orders), one merge bug fixed
+
+Merged into `ngsolve`: `origin/master` f81e5bdf8 (5d5cfe6eb) and `gitlab/master` 92e1dab52 (87fda35b0); netgen fork
+merged first (c94abd40, contains upstream 47e97178 and the fork's 449bb149). One textual conflict
+(`basiclinalg/CMakeLists.txt`: the fork's `dense_linalg.cpp` and upstream's `gemm_sme.cpp`, both kept).
+
+**Merge bug, fixed in 27de66115.** Upstream c70289416 uses the fixed-order H1 elements (`H1HighOrderFEFO`, orders 1-3,
+trigs and tets) whenever the order is constant (before: only with `fixedorder=True`). They pass the cached D⁻¹ to
+`H1HighOrderFE` in `Generic()`; upstream hands over the slot of the vertex-order class, while the fork's
+`H1HighOrderFE::SetDualInverse` takes the table and adds the class itself (b878c4c28). So the class was added twice:
+`Set(cf, dual=True)` gave NaN on tets at orders 2 and 3. Seen as 4 failures of NGSolve's own suite
+(`test_fespace_diffops::test_fespaces_3d`, `test_evaluate::test_eval_curved_surface`,
+`test_mesh::test_mixedregion_gridfunction_setitem`, one `test_bem` case) that pass on pristine 92e1dab52 and on the
+pre-merge fork. Fix: the space passes the table to the fixed-order elements too. New test
+`tests/pytest/test_h1_dual_set_polynomial.py` (dual Set reproduces degree-k polynomials, orders 1-4, 2D/3D): 3/8 fail
+before, 8/8 after; pristine upstream 8/8.
+**Consequence for the MR:** `mr/fix-periodic-dual-inverse` replays cleanly onto 92e1dab52 but alone it would create
+this NaN there (upstream's fixed-order path is now the default): 27de66115 has to go into that MR. Upstream still
+fails `test_periodic_dual_set` 8/10 (H1 from order 3, HCurl/HDiv/HCurlCurl from order 2); the fork passes 10/10.
+
+**Other checks (Mac, dev build 6.2.2608-587-g27de66115).** NGSolve's suite file by file: 2521 passed, no failures.
+`test_fuzz_comp.py::test_huge_sizes` (upstream, 15 Nov) allocates ~13 GB on purpose: killed by the 12G cap of
+`update.sh` on the fork and on pristine upstream alike, 30/30 with a 22G cap (6 s, peak 13.2 GB); `update.sh` now
+deselects it. Upstream `test_h1_orders.py` 63/63. MR branches against 92e1dab52: all 31 `mr/*` replay cleanly except
+`mr/feature-bla-dense-linalg` and `mr/fix-svd-accelerate` (the one-line CMakeLists conflict above).
+
 ## ngsjit: classes, parallel loops, integer arrays (2026-11-19; ngsolve-jit branch `jitclass`)
 
 Gap (KG `ngs-jit-parallel-classes`): NGSolve has no Python-level parallel loop, `CompilePythonModule` pastes a
