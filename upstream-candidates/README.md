@@ -639,3 +639,17 @@ rewritten as one jitclass match the hand-written C++ in iterates (2e-14) and spe
 Mac, 8 threads: 16.2 ms jit vs 17.5 ms C++; 1.1e5 dofs: 2.56 vs 2.52 ms; numbers in `jit/JITCLASS.md` §6).
 Upstream candidate (NGSolve, later): a `CompilePythonModule` variant that accepts namespace-scope code, and a
 documented `ParallelFor` usable from compiled snippets.
+
+## Static condensation in assembly: LU instead of the explicit inverse, optional block partition (2026-11-25; proposed, not implemented)
+`BilinearForm(condense=True)` eliminates the LOCAL dofs of each element with one dense LapackInverse (getrf+getri) in
+the assembly loop (comp/bilinearform.cpp, timers "static condensation", "static condensation mult"), and with
+keep_internal stores that inverse as `inner_solve`. Measured on real element matrices of a 7-field space-time HDG
+system (n_i = 1575 interior, n_b = 420 coupling dofs per quad, order 14; one thread): explicit inverse + the two
+products 1.25e10 flops, 0.17 s (Mac M1) / 0.55–0.75 s (Xeon E7-8867 v3); LU + getrs for the n_b columns only, no API
+change, 0.093 s (1.8× on the Mac). With a block partition of the local dofs by FESpace component in which the matrix is
+block lower-triangular plus one border group (full row, a few column blocks), block forward substitution over the
+nonzero blocks plus a Schur complement on the border group needs 4.4e9 flops (2.8× fewer), same result to 1e-14 … 1e-11.
+API sketch: `BilinearForm(fes, condense=True, condense_blocks=[[2, 5], [3, 6], [1, 4], [0]], condense_border=1)` (component
+groups in elimination order; the last `condense_border` groups form the border); without it, (1) LU + getrs. Store LU
+factors instead of `inner_solve` and apply them with getrs. Gauss–Seidel on the border instead of the Schur complement is
+not accurate enough there. Prototype: `scripts/rt_block_condense.py` (private research repo). KG `ngs-condense-block-elimination`.
