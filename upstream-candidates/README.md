@@ -653,3 +653,23 @@ API sketch: `BilinearForm(fes, condense=True, condense_blocks=[[2, 5], [3, 6], [
 groups in elimination order; the last `condense_border` groups form the border); without it, (1) LU + getrs. Store LU
 factors instead of `inner_solve` and apply them with getrs. Gauss–Seidel on the border instead of the Schur complement is
 not accurate enough there. Prototype: `scripts/rt_block_condense.py` (private research repo). KG `ngs-condense-block-elimination`.
+
+## Dense product without a BLAS switch (2026-11-30; measured, proposed, not implemented)
+ngbla multiplies dense matrices with its own SIMD kernel at every size; `CalcInverse` switches to LAPACK from n = 100,
+the product has no such switch. `bench_dense_kernels.py` (one thread per process, k processes at once; results in
+`results/dense_kernels_fork.json` and `results/dense_kernels_tensor_fork.json`), product C = A B in GFlop/s, ngbla / BLAS:
+
+| machine | k at once | n = 32 | 128 | 256 | 1024 | 2048 | 1183 × 1183 × 364 |
+|---|---|---|---|---|---|---|---|
+| Mac M1 Max, Accelerate | 1 | 31 / 44 | 46 / 280 | 47 / 329 | 47 / 291 | 44 / 243 | 45 / 300 (6.7×) |
+| Mac M1 Max, Accelerate | 8 | 211 / 207 | 335 / 687 | 338 / 740 | 311 / 440 | 263 / 397 | 279 / 448 (1.6×) |
+| Xeon E7-8867 v3, OpenBLAS (numpy) | 1 | 17 / 10 | 30 / 28 | 32 / 33 | 31 / 36 | 27 / 34 | 30 / 35 (1.1×) |
+| Xeon E7-8867 v3, OpenBLAS (numpy) | 16 | 152 / 91 | 221 / 264 | 219 / 311 | 222 / 399 | 234 / 467 | 234 / 381 (1.6×) |
+
+Categories: below n ≈ 64 ngbla is faster; from n ≈ 128 on Apple silicon BLAS is 5–7× faster on one thread and 1.4–2.2×
+in a parallel loop (Accelerate's kernel scales 1.5–2.4× from 1 to 8 at once, ngbla's 6–7×); on the x86 server the two are
+equal on one thread (measured on a shared machine at load 30, ±30 %; MKL not measured). The dense inverse is already on
+the fast path (as fast or faster than numpy at every size). Results agree to 1e-10, so this is an optimisation, not a bug.
+Proposal: a size switch to `dgemm` in the matrix product (`BASE_LapackMult` exists in `ng_lapack.hpp`) for
+min(n, m, k) ≳ 128, at least on Apple silicon. For static condensation with element blocks of about 1000 unknowns:
+5–7× on the three products in a serial loop, 1.4–2.2× in a parallel one.
