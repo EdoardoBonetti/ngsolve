@@ -120,7 +120,23 @@ namespace ngcomp
       for (size_t i = 0; i < mir.Size(); i++)
         hx(i) = x(0,i) / mir[i].GetMeasure();
       static_cast<const BaseScalarFiniteElement&>(fel).AddDualTrans (mir.IR(), hx, y);
-    }    
+    }
+
+    template <typename FEL, class MIR>
+    static void AddTransSIMDIR (const FEL & fel, const MIR & mir,
+                                BareSliceMatrix<SIMD<Complex>> x, BareSliceVector<Complex> y)
+    {
+      STACK_ARRAY(SIMD<double>, memx, mir.Size());
+      FlatVector<SIMD<double>> hx(mir.Size(), &memx[0]);
+      auto & sfel = static_cast<const BaseScalarFiniteElement&>(fel);
+      double * py = reinterpret_cast<double*> (y.Data());
+      for (size_t i = 0; i < mir.Size(); i++)
+        hx(i) = x(0,i).real() / mir[i].GetMeasure();
+      sfel.AddDualTrans (mir.IR(), hx, BareSliceVector<double> (y.Size(), 2*y.Dist(), py));
+      for (size_t i = 0; i < mir.Size(); i++)
+        hx(i) = x(0,i).imag() / mir[i].GetMeasure();
+      sfel.AddDualTrans (mir.IR(), hx, BareSliceVector<double> (y.Size(), 2*y.Dist(), py+1));
+    }
   };
 
 
@@ -728,36 +744,42 @@ namespace ngcomp
         flags.GetDefineFlagX("wb_withedges").IsFalse()) wb_loedge = false;
     wb_edge = flags.GetDefineFlag ("wb_fulledges");
     
-    // Variable order space: 
-    //      in case of (variableorder && order) or (relorder) 
-    order_spec.mesh_orders = flags.GetDefineFlag("variableorder");  
     fixed_order = false;
-    order = int (flags.GetNumFlag ("order",1)); 
-    if (order < 1) order = 1;
-
-    if(flags.NumFlagDefined("relorder") && !flags.NumFlagDefined("order")) 
-      order_spec.mesh_orders = 1; 
-    
-    order_spec.rel_order=int(flags.GetNumFlag("relorder",order-1)); 
-
     print = flags.GetDefineFlag("print");
 
-    if(flags.NumFlagDefined("order") && flags.NumFlagDefined("relorder")) 
+    if (LinkOrders (flags))
+      order = max (order, 1);
+    else
       {
-	if(order_spec.mesh_orders)
-	  cerr << " WARNING: H1HoFeSpace: inconsistent flags: variableorder, order and relorder "
-	       << "-> variable order space with rel_order " << order_spec.rel_order << "is used, but order is ignored " << endl; 
-	else 
-	  cerr << " WARNING: H1HoFeSpace: inconsistent flags: order and rel_order "
-	       << "-> uniform order space with order " << order << " is used " << endl; 
+        // Variable order space: in case of (variableorder && order) or (relorder)
+        auto & base = *order_spec.base;
+        base.mesh_orders = flags.GetDefineFlag("variableorder");
+        order = int (flags.GetNumFlag ("order",1));
+        if (order < 1) order = 1;
+        base.order = order;
+
+        if(flags.NumFlagDefined("relorder") && !flags.NumFlagDefined("order"))
+          base.mesh_orders = 1;
+
+        base.rel_order=int(flags.GetNumFlag("relorder",order-1));
+
+        if(flags.NumFlagDefined("order") && flags.NumFlagDefined("relorder"))
+          {
+            if(base.mesh_orders)
+              cerr << " WARNING: H1HoFeSpace: inconsistent flags: variableorder, order and relorder "
+                   << "-> variable order space with rel_order " << base.rel_order << "is used, but order is ignored " << endl;
+            else
+              cerr << " WARNING: H1HoFeSpace: inconsistent flags: order and rel_order "
+                   << "-> uniform order space with order " << order << " is used " << endl;
+          }
+
+        base.hp_slope = flags.GetNumFlag ("hpslope", 0);
+        base.hp_minorder = 1;
+        if (base.hp_slope < 0)
+          throw Exception ("H1HighOrderFESpace: hpslope must not be negative");
+        if (base.hp_slope > 0 && base.mesh_orders)
+          throw Exception ("H1HighOrderFESpace: hpslope not together with variableorder / relorder");
       }
-    
-    order_spec.hp_slope = flags.GetNumFlag ("hpslope", 0);
-    order_spec.hp_minorder = 1;
-    if (order_spec.hp_slope < 0)
-      throw Exception ("H1HighOrderFESpace: hpslope must not be negative");
-    if (order_spec.hp_slope > 0 && order_spec.mesh_orders)
-      throw Exception ("H1HighOrderFESpace: hpslope not together with variableorder / relorder");
 
     order_spec.order_cell = int (flags.GetNumFlag ("orderinner", -1));
     order_spec.order_face = int (flags.GetNumFlag ("orderface", -1));
@@ -952,6 +974,12 @@ into the wirebasket.
     docu.Arg("hpslope") = "double = 0\n"
       "  On meshes refined by RefineHP: the order decreases by hpslope per level\n"
       "  of geometric refinement, in each local direction of an element.";
+    docu.Arg("orderlink") = "FESpace\n"
+      "  Take the orders of regions and elements from this space, offset by relorder.\n"
+      "  Only the given space sets these orders.";
+    docu.Arg("relorder") = "int = 0\n"
+      "  With orderlink: order relative to the linked space.\n"
+      "  Without: order relative to the element orders of the mesh (as variableorder).";
     return docu;
   }
 
@@ -965,13 +993,14 @@ into the wirebasket.
     RegionTimer reg(timer);
 
     // timer1.Start();
+    bool base_changed = order_spec.base->timestamp > order_base_resolved;
     FESpace::Update();
     ClearDualInverse();
 
 
     if (low_order_space) low_order_space -> Update();
     
-    bool first_update = GetTimeStamp() < ma->GetTimeStamp();
+    bool first_update = base_changed || GetTimeStamp() < ma->GetTimeStamp();
     if (first_update) timestamp = NGS_Object::GetNextTimeStamp();
     
     int dim = ma->GetDimension();
@@ -1035,7 +1064,7 @@ into the wirebasket.
 
 	if(print) 
 	  {
-	    *testout << " H1HoFESpace order " << order << " , var_order " << order_spec.mesh_orders << " , relorder " << order_spec.rel_order << endl;  
+	    *testout << " H1HoFESpace order " << order << " , var_order " << order_spec.base->mesh_orders << " , relorder " << order_spec.base->rel_order << endl;  
 	    (*testout) << "used_vertex (h1): " << used_vertex << endl;
 	    (*testout) << "used_edge (h1): " << used_edge << endl;
 	    (*testout) << "used_face (h1): " << used_face << endl;
@@ -1278,7 +1307,7 @@ into the wirebasket.
 
     if (archive.Input())
       UpdateDofTables();
-    archive & order_spec.rel_order & order_spec.mesh_orders & fixed_order & wb_loedge;
+    archive & order_spec.base->rel_order & order_spec.base->mesh_orders & fixed_order & wb_loedge;
     archive & used_vertex & used_edge & used_face;
     archive & order_spec.order_cell & order_spec.order_face 
       & order_spec.order_edge & uniform_order_quad & uniform_order_trig;
@@ -2499,15 +2528,20 @@ into the wirebasket.
 
   VectorH1FESpace::VectorH1FESpace (shared_ptr<MeshAccess> ama, const Flags & flags, 
                      bool checkflags)
-      : CompoundFESpace(ama, flags)
+      : CompoundFESpaceAllSame(ama, flags)
     {
       type = "VectorH1";
       Array<string> dirichlet_comp;
       string dirnames[] = { "dirichletx", "dirichlety", "dirichletz" };
-      interleaved = flags.GetDefineFlag("interleaved");
+      bool linked = LinkOrders (flags);
       for (int i = 0; i <  ma->GetDimension(); i++)
         {
           Flags tmpflags = flags;
+          if (!linked && i > 0)
+            {
+              tmpflags.SetFlag ("orderlink", std::any (spaces[0]->GetOrderSpecification().base));
+              tmpflags.SetFlag ("relorder", 0.0);
+            }
           if (flags.StringFlagDefined(dirnames[i]))
             {
               auto dir = flags.GetStringFlag(dirnames[i]);
@@ -2532,6 +2566,13 @@ into the wirebasket.
               tmpflags.SetFlag ("dirichlet_bbbnd", dir);
             }
           AddSpace (make_shared<H1HighOrderFESpace> (ama, tmpflags));
+        }
+      if (!linked && spaces.Size())
+        {
+          // the compound space sets the orders
+          order_spec.base = spaces[0]->GetOrderSpecification().base;
+          order_spec.base->creator = this;
+          order_spec.base->creator_name = "VectorH1";
         }
 
       switch (ma->GetDimension())
@@ -2584,9 +2625,10 @@ into the wirebasket.
         }
     }
 
-  FiniteElement & VectorH1FESpace :: GetFE (ElementId ei, Allocator & alloc) const
+  shared_ptr<BaseMatrix> VectorH1FESpace ::
+  GetTraceOperator (shared_ptr<FESpace> tracespace, bool avg) const
   {
-    return *new (alloc) VectorFiniteElement (spaces[0]->GetFE(ei, alloc), spaces.Size());
+    return FESpace::GetTraceOperator (tracespace, avg);
   }
 
   DocInfo VectorH1FESpace :: GetDocu ()
@@ -2638,44 +2680,12 @@ in this smaller space, which makes elasticity element matrices considerably chea
     docu.Arg("orderedge");
     docu.Arg("orderface");    
     docu.Arg("hpslope");
+    docu.Arg("orderlink");
+    docu.Arg("relorder");
     
     return docu;
   }
 
-  void VectorH1FESpace :: FinalizeUpdate()
-  {
-    CompoundFESpace::FinalizeUpdate();
-
-    if (interleaved)
-      {
-	free_dofs = make_shared<BitArray> (GetNDof());
-	free_dofs->Set();
-
-        size_t dim = spaces.Size();
-	for (int i = 0; i < spaces.Size(); i++)
-	  {
-	    shared_ptr<BitArray> free_dofs_sub = spaces[i]->GetFreeDofs();
-            size_t nd = free_dofs_sub->Size();
-            for (size_t j = 0, jj = i; j < nd; j++, jj+=dim)
-              if (!free_dofs_sub->Test(j))
-                free_dofs->Clear (jj);
-	  }
-
-        for (size_t i = 0; i < ctofdof.Size(); i++)
-          if (ctofdof[i] == UNUSED_DOF)
-            free_dofs->Clear(i);
-
-	dirichlet_dofs = *free_dofs;
-	dirichlet_dofs.Invert();
-
-        external_free_dofs = make_shared<BitArray>(GetNDof());
-        *external_free_dofs = *free_dofs;
-        for (int i = 0; i < ctofdof.Size(); i++)
-          if (ctofdof[i] & CONDENSABLE_DOF)
-            external_free_dofs->Clear(i);
-      }
-  }
-    
   void VectorH1FESpace::SetOrder (ELEMENT_TYPE et, TORDER order)
   {
     FESpace::SetOrder(et, order);
@@ -2692,23 +2702,17 @@ in this smaller space, which makes elasticity element matrices considerably chea
   
   void VectorH1FESpace :: SetOrder (const Region & region, int order)
   {
-    order_stale = 2;
-    for (auto & spc : spaces)
-      spc->SetOrder (region, order);
+    SetRegionOrder (region, max(order, 1));
   }
 
   void VectorH1FESpace :: SetOrder (const Region & region, IVec<2> order, shared_ptr<CoefficientFunction> direction)
   {
-    order_stale = 2;
-    for (auto & spc : spaces)
-      spc->SetOrder (region, order, direction);
+    SetRegionOrder (region, max(order[0], 1), max(order[1], 1), direction);
   }
 
   void VectorH1FESpace :: SetOrder (ElementId ei, IVec<3> order)
   {
-    order_stale = 2;
-    for (auto & spc : spaces)
-      spc->SetOrder (ei, order);
+    SetCellOrder (ei, IVec<3> (max(order[0],1), max(order[1],1), max(order[2],1)));
   }
 
   int VectorH1FESpace :: GetOrder (NodeId ni) const
@@ -2718,46 +2722,6 @@ in this smaller space, which makes elasticity element matrices considerably chea
     return 0;
   }
 
-  void VectorH1FESpace :: GetDofNrs (ElementId ei, Array<DofId> & dnums) const
-  {
-    if (interleaved)
-      {
-        spaces[0]->GetDofNrs(ei, dnums);
-        int size1 = dnums.Size();
-        int dim = spaces.Size();
-        dnums.SetSize(dim*size1);
-        for (int i = size1-1; i >= 0; i--)
-          {
-            DofId di = dnums[i];
-            for (int j = 0; j < dim; j++)
-              dnums[dim*i+j] = dim*di+j;
-          }
-      }
-    else
-      CompoundFESpace::GetDofNrs(ei, dnums);
-  }
-  
-  void VectorH1FESpace :: GetDofNrs (NodeId ni, Array<DofId> & dnums) const
-  {
-    if (interleaved)
-      {
-        spaces[0]->GetDofNrs(ni, dnums);
-        int size1 = dnums.Size();
-        int dim = spaces.Size();
-        dnums.SetSize(dim*size1);
-        for (int i = size1-1; i >= 0; i--)
-          {
-            DofId di = dnums[i];
-            for (int j = 0; j < dim; j++)
-              dnums[dim*i+j] = dim*di+j;
-          }
-      }
-    else
-      CompoundFESpace::GetDofNrs(ni, dnums);
-  }
-
-  
-  
   static RegisterFESpace<H1HighOrderFESpace> init ("h1ho");
   static RegisterFESpace<VectorH1FESpace> initvec ("VectorH1");
 }

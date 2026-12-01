@@ -113,9 +113,10 @@ namespace ngcomp
     { bool elementwise; return CellBaseOrder (ei, ma->GetElIndex(ei), elementwise); }
     ORDER_POLICY GetOrderPolicy () const override { return DerivedOrderPolicy(); }
     
-    void SetEdgeOrder (int enr, int eo) { order_edge[enr] = eo; }
-    void SetFaceOrder (int fnr, IVec<2> fo) { order_face[fnr] = fo; }
-    void SetElementOrder (int elnr, IVec<3> elo) { order_inner[elnr] = elo; }
+    // set resolved orders directly: no fixed order elements anymore
+    void SetEdgeOrder (int enr, int eo) { order_edge[enr] = eo; fixed_order = false; }
+    void SetFaceOrder (int fnr, IVec<2> fo) { order_face[fnr] = fo; fixed_order = false; }
+    void SetElementOrder (int elnr, IVec<3> elo) { order_inner[elnr] = elo; fixed_order = false; }
 
     virtual FlatArray<VorB> GetDualShapeNodes (VorB vb) const override;
 
@@ -137,14 +138,13 @@ namespace ngcomp
   };
 
 
-  class VectorH1FESpace : public CompoundFESpace
+  class VectorH1FESpace : public CompoundFESpaceAllSame
   {
-    bool interleaved;
   public:
     VectorH1FESpace (shared_ptr<MeshAccess> ama, const Flags & flags, 
                      bool checkflags = false);
 
-    FiniteElement & GetFE (ElementId ei, Allocator & alloc) const override;
+    shared_ptr<BaseMatrix> GetTraceOperator (shared_ptr<FESpace> tracespace, bool avg) const override;
 
     static DocInfo GetDocu ();
 
@@ -154,21 +154,19 @@ namespace ngcomp
     void SetOrder (const Region & region, int order) override;
     void SetOrder (const Region & region, IVec<2> order, shared_ptr<CoefficientFunction> direction) override;
     void SetOrder (ElementId ei, IVec<3> order) override;
-    IVec<3> GetOrder (ElementId ei) const override { return spaces[0]->GetOrder (ei); }
+    IVec<3> GetOrder (ElementId ei) const override
+    { bool elementwise; return CellBaseOrder (ei, ma->GetElIndex(ei), elementwise); }
+    // single node orders are in the components
     const OrderSpecification & GetOrderSpecification () const override
     { return spaces[0]->GetOrderSpecification(); }
-    void SetOrderSpecification (const OrderSpecification & spec) override
+    void SetOrderSpecification (const OrderSpecification & spec, bool creator) override
     {
-      order_stale = 2;
-      for (auto & spc : spaces) spc->SetOrderSpecification (spec);
+      FESpace::SetOrderSpecification (spec, creator);
+      for (auto & spc : spaces) spc->SetOrderSpecification (spec, false);
     }
     virtual int GetOrder (NodeId ni) const override;
     using FESpace::GetOrder;
 
-    virtual void FinalizeUpdate() override;
-
-    void GetDofNrs (ElementId ei, Array<DofId> & dnums) const override;
-    void GetDofNrs (NodeId ni, Array<DofId> & dnums) const override;
 
     virtual string GetClassName () const override
     {
