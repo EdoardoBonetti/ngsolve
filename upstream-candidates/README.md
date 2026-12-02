@@ -673,3 +673,20 @@ the fast path (as fast or faster than numpy at every size). Results agree to 1e-
 Proposal: a size switch to `dgemm` in the matrix product (`BASE_LapackMult` exists in `ng_lapack.hpp`) for
 min(n, m, k) ≳ 128, at least on Apple silicon. For static condensation with element blocks of about 1000 unknowns:
 5–7× on the three products in a serial loop, 1.4–2.2× in a parallel one.
+
+## A GPU unsymmetric sparse direct solver via cuDSS (2026-12-02; proposed, not implemented)
+`ngscuda` provides `DeviceSparseMatrix` (SpMV), `DeviceBlockGaussSeidel` and `DeviceSparseCholesky`, but the GPU direct
+solver is **SPD only** — there is no GPU *unsymmetric* sparse direct solver. Non-symmetric sparse systems from upwind /
+DG discretisations (structurally symmetric pattern, numerically unsymmetric) therefore have no GPU factorisation path:
+they stay on the CPU UMFPACK, which dominates the cost at ~1e6 unknowns (tens of seconds per factor, super-linear).
+GPU iterative (`DeviceSparseMatrix` + `DeviceBlockGaussSeidel`) needs a preconditioner that indefinite systems of this
+kind lack (element-block Gauss–Seidel takes hundreds of iterations). CPU-side ordering does not help either: such a
+condensed trace matrix is dense-blocked (fill ≈ 16× independent of COLAMD vs METIS) and irreducible (its block-triangular
+form is a single block), so KLU and nested dissection give no win, and UMFPACK's multifrontal BLAS-3 is already optimal.
+
+Proposal: a `DeviceSparseLU : BaseMatrix` linked against NVIDIA **cuDSS** (analyse → factor → solve on the device),
+registered as `inverse="cudss"` in the `sparsematrix.cpp` inverse dispatch and the `python_linalg` solver list, mirroring
+`UmfpackInverse`; keep the device CSR across a Newton step to reuse the factor. Scope the PCIe-transfer and device-memory
+cost on an H100 before building — this is a large effort with uncertain payoff. Alternative if cuDSS is not wired in: a
+GPU batched-dense path (`cuda_ngbla`) for the static-condensation element blocks, which speeds assembly but not the
+trace factor.
