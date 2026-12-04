@@ -315,15 +315,18 @@ namespace ngfem
       // throw Exception (\"cannot evaluate ProxyFunction without userdata\");\n \
           ";
 
+    // a complex trial function has its values in the complex store of the userdata (AssignMemory(..., IsComplex())
+    // allocates only that one, and the complex Apply fills it through GetAMemoryC): read it as complex numbers
+    const bool cplx = IsComplex();
     if(!testfunction) {
       header+=
 "      if ({ud}->fel) {\n\
      //     if ({ud}->HasMemory ({this})) {\n";
       if(code.is_simd) {
-        header += "auto x = {ud}->GetAMemory ({this});\n";
+        header += cplx ? "auto x = {ud}->GetAMemoryC ({this});\n" : "auto x = {ud}->GetAMemory ({this});\n";
         header += "{values}.AssignMemory(x.Height(), x.Width(), &x(0,0));\n";
       } else {
-        header += "auto x = {ud}->GetMemory ({this});\n";
+        header += cplx ? "auto x = {ud}->GetMemoryC ({this});\n" : "auto x = {ud}->GetMemory ({this});\n";
         header += "{values}.AssignMemory(x.Height(), x.Width(), &x(0,0));\n";
       }
       header+=
@@ -415,7 +418,8 @@ namespace ngfem
     variables["comp_string"] = testfunction ? "test_comp" : "trial_comp";
     variables["testfunction"] = ToLiteral(testfunction);
 
-    variables["flatmatrix"] = code.is_simd ? "FlatMatrix<SIMD<double>>" : "FlatMatrix<double>";
+    string base_type = cplx ? "Complex" : "double";
+    variables["flatmatrix"] = code.is_simd ? "FlatMatrix<SIMD<" + base_type + ">>" : "FlatMatrix<" + base_type + ">";
 
     variables["has_values"] = Var("has_values", index).S();
     variables["values"] = Var("values", index).S();
@@ -426,7 +430,7 @@ namespace ngfem
     if(code.deriv==2)
       variables["get_component"] = ".DValue(0)";
 
-    string scal_type = "double";
+    string scal_type = base_type;
     if(code.is_simd) scal_type = "SIMD<" + scal_type + ">";
     if(code.deriv==1) scal_type = "AutoDiff<1,"+scal_type+">";
     if(code.deriv==2) scal_type = "AutoDiffDiff<1,"+scal_type+">";

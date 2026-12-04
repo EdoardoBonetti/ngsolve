@@ -37,6 +37,7 @@ Every result is a JSON in `results/` with wall time, peak memory, machine, threa
 | netgen test_split_alfeld | 1 of 3 fail | `ngmesh.SplitAlfeld()` puts the 3D vertex outside the tet (inverted elements, volume 2 on the unit cube) |
 | test_multivector_orthogonalize | 30 of 64 fail | `MultiVector.Orthogonalize()` without `ipmat` not orthonormal from 4 vectors on |
 | test_real_operator_complex_vector | 1 of 6 fail | a real BDDC applied to a complex vector raises (matrix, Cholesky, UMFPACK, Jacobi already work on master) |
+| test_complex_realcompile_apply | crash (segfault) in every complex case | a `realcompile`d integrand on a complex space: `Apply` of a `nonassemble` form reads the trial values from the real store of `ProxyUserData`, which the complex `Apply` never allocates (`ProxyFunction::GenerateCode`, 8 lines); also fixes `SIMD<double> - SIMD<Complex>` compile errors of linear complex integrands |
 
 ## Measured speed-ups (same machine, same options)
 
