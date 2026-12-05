@@ -16,6 +16,23 @@
 namespace ngfem
 {
   bool symbolic_integrator_uses_diff = false;
+
+  bool IsRealCompiledCF (const CoefficientFunction & cf);      // fem/coefficient.cpp
+
+  // symbolic_integrator_uses_diff for one integrand. A real-compiled integrand (Compile(realcompile=True)) is excluded:
+  // CompiledCoefficientFunction::DiffJacobi compiles every derivative again with the C++ compiler, so building the
+  // dcf_dtest / ddcf_dtest_dtrial derivatives below costs one compiler run per test (and test x trial) proxy, i.e.
+  // tens of seconds for every new form, while the non-diff evaluation of the compiled code assembles about as fast.
+  static bool UsesDiff (CoefficientFunction & cf)
+  {
+    if (!symbolic_integrator_uses_diff) return false;
+    bool real_compiled = false;
+    cf.TraverseDAG ([&real_compiled] (CoefficientFunction & node)
+                    { if (IsRealCompiledCF (node)) real_compiled = true; });
+    if (real_compiled)
+      cout << IM(3) << "integrand is real-compiled: no symbolic differentiation by proxies" << endl;
+    return !real_compiled;
+  }
   
   ProxyFunction ::
   ProxyFunction (shared_ptr<ngcomp::FESpace> afes,
@@ -1057,7 +1074,7 @@ namespace ngfem
     
     dcf_dtest.SetSize(proxies.Size());
 
-    if (symbolic_integrator_uses_diff)
+    if (UsesDiff (*cf))
       for (auto i : Range(proxies))
       {
         try
@@ -1498,7 +1515,7 @@ namespace ngfem
     dcf_dtest.SetSize(test_proxies.Size());
     ddcf_dtest_dtrial.SetSize(test_proxies.Size(), trial_proxies.Size());
 
-    if (symbolic_integrator_uses_diff)
+    if (UsesDiff (*cf))
       {
         for (auto i : Range(test_proxies))
           {
@@ -4301,7 +4318,7 @@ namespace ngfem
         }
     */
 
-    if (symbolic_integrator_uses_diff)
+    if (UsesDiff (*cf))
       {
         for (auto i : Range(test_proxies))
           {
@@ -5608,7 +5625,7 @@ namespace ngfem
     
     dcf.SetSize(trial_proxies.Size());
     ddcf.SetSize(sqr(trial_proxies.Size()));    
-    if (symbolic_integrator_uses_diff)
+    if (UsesDiff (*cf))
       {
         try
           {
